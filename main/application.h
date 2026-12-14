@@ -75,6 +75,13 @@ public:
      */
     bool SetDeviceState(DeviceState state);
 
+    /* 2026-11-18 板级监听设备状态变化（唤醒 → 头部抬起，待机 → 低头）。
+       ⚠️ 回调在 TransitionTo() 的**调用者上下文**执行（可能是音频任务），
+       里面只能做轻量、非阻塞的事（如 esp_now_send 这种异步投递）。 */
+    void SetDeviceStateCallback(std::function<void(DeviceState)> callback) {
+        device_state_cb_ = std::move(callback);
+    }
+
     /**
      * Schedule a callback to be executed in the main task
      */
@@ -108,6 +115,12 @@ public:
 
     void Reboot();
     void WakeWordInvoke(const std::string& wake_word);
+    /* 2026-11-20 文字对话：把一段文字当成"用户说的这句话"上报服务器。
+       任意任务可调用（内部 Schedule 到主任务）。
+       ⚠️ 不能直接用 WakeWordInvoke 代替：CONFIG_SEND_WAKE_WORD_DATA 关掉后，
+          唤醒流程根本不发 listen/detect 的 text，服务器收到的只是"开始聆听"，
+          450ms 后就自己结束会话（没有 ASR、没有回答）。 */
+    void SendTextToAi(const std::string& text);
     bool UpgradeFirmware(const std::string& url, const std::string& version = "");
     bool CanEnterSleepMode();
     void SendMcpMessage(const std::string& payload);
@@ -155,6 +168,13 @@ private:
        「语音打断」开关用，避免通知盖住菜单）。SetAecMode 是 notify=true 的包装。 */
     void ApplyAecMode(AecMode mode, bool notify);
 
+    /* 2026-11-20 打断安全音量：
+       语音打断开着时，AI 说话期间把播放幅度压到 kSpeakingOutputScale，
+       同时重新打开上行门限（SetUplinkSuppress）。唤醒→说话→说完 的每次
+       状态变化都会调一次，传 false 就恢复原音量 + 关闸。
+       打断关着时不压、不开闸 → 用户可以把音量开到最大。 */
+    void ApplyInterruptSafeAudio(bool speaking);
+
     std::mutex mutex_;
     std::deque<std::function<void()>> main_tasks_;
     std::unique_ptr<Protocol> protocol_;
@@ -165,9 +185,13 @@ private:
        不必重走 TCP+TLS+server hello（800~1100ms）。空闲 60s 才真关。 */
     esp_timer_handle_t idle_channel_close_timer_ = nullptr;
     DeviceStateMachine state_machine_;
+    /* 2026-11-18 板级状态监听（标板：头部舵机随唤醒抬头 / 待机低头） */
+    std::function<void(DeviceState)> device_state_cb_;
     ListeningMode listening_mode_ = kListeningModeAutoStop;
     AecMode aec_mode_ = kAecOff;
     bool voice_interrupt_enabled_ = true;   /* 2026-11-12 语音打断开关 */
+    /* 2026-11-20 打断安全音量当前是否生效（避免每 tick 重复打日志/重复写） */
+    bool interrupt_safe_audio_ = false;
     /* 2026-11-15 启动成功音押后标志（开机模式选择列表还开着时置位） */
     bool success_sound_pending_ = false;
     std::string last_error_message_;
@@ -179,12 +203,17 @@ private:
     bool has_server_time_ = false;
     /* 2026-11-14 原子化：收包在协议任务里读，abort 在主任务里写 */
     std::atomic<bool> aborted_{false};
+    /* Invalidate delayed TTS events from a locally aborted conversation. */
+    std::atomic<uint32_t> speaking_generation_{0};
     bool assets_version_checked_ = false;
     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
     /* 2026-11-15：语音唤醒慢路径在 BeginWakeWordInvoke 里就已经"一叫就响"播过
        提示音了，ContinueWakeWordInvoke 不能再置 play_popup_on_listening_，
        否则进 listening 时会重复响一次（"叮叮"）。 */
     bool wake_popup_preplayed_ = false;
+    /* 2026-11-20 文字对话：待上报的文本（在 ContinueWakeWordInvoke 里发完即清，
+       回待机时也清，避免下一轮语音唤醒把旧文字当成用户说的话发出去） */
+    std::string pending_chat_text_;
     /* 2026-11-15：进入 idle 的时刻（esp_timer 微秒）。用于"回待机 1.5s 内
        不接唤醒词"的冷却 —— 防止按 BOOT 退出后自己语音尾巴被误认。 */
     int64_t idle_enter_us_ = 0;

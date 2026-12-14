@@ -39,6 +39,8 @@ public:
     virtual void ShowNotification(const std::string& notification, int duration_ms = 3000);
     virtual void SetEmotion(const char* emotion);
     virtual void SetChatMessage(const char* role, const char* content);
+    // Both strings empty deactivate the UI; an empty code with a message shows pending activation.
+    virtual void SetActivationCode(const std::string& code, const std::string& message);
     virtual void ClearChatMessages();
     virtual void SetTheme(Theme* theme);
     virtual Theme* GetTheme() { return current_theme_; }

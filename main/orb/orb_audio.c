@@ -53,8 +53,22 @@ static volatile int g_sink_level = 0;                 /* 0..1000 */
 static volatile int g_sink_band[4] = {0, 0, 0, 0};
 static volatile int g_sink_seq = 0;                   /* 有新数据就 +1 */
 
-void orb_feed_pcm_global(const int16_t *pcm, int n) {
-    if (!pcm || n < 16) return;
+static unsigned int g_consumers = ORB_AUDIO_CONSUMER_LEGACY;
+
+void orb_audio_set_consumer_enabled(orb_audio_consumer_t consumer, int enabled) {
+    const unsigned int bit = (unsigned int)consumer;
+    if (enabled) {
+        __atomic_fetch_or(&g_consumers, bit, __ATOMIC_RELAXED);
+    } else {
+        __atomic_fetch_and(&g_consumers, ~bit, __ATOMIC_RELAXED);
+    }
+}
+
+void orb_feed_pcm_global(const int16_t* pcm, int n) {
+    if (__atomic_load_n(&g_consumers, __ATOMIC_RELAXED) == 0)
+        return;
+    if (!pcm || n < 16)
+        return;
     if (!g_sink_ready) {
         orb_audio_init(&g_sink, 16000);
         g_sink.gain = 1.8f;          /* 小智的 PCM 偏轻，给点增益才看得出起伏 */

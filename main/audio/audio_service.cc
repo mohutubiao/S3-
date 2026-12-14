@@ -60,6 +60,9 @@ AudioService::~AudioService() {
     if (output_resampler_ != nullptr) {
         esp_ae_rate_cvt_close(output_resampler_);
     }
+    if (aec_ref_resampler_ != nullptr) {
+        esp_ae_rate_cvt_close(aec_ref_resampler_);
+    }
 }
 
 void AudioService::Initialize(AudioCodec* codec) {
@@ -92,6 +95,18 @@ void AudioService::Initialize(AudioCodec* codec) {
         auto resampler_ret = esp_ae_rate_cvt_open(&input_resampler_cfg, &input_resampler_);
         if (input_resampler_ == nullptr) {
             ESP_LOGE(TAG, "Failed to create input resampler, error code: %d", resampler_ret);
+        }
+    }
+
+    /* 2026-11-19 软件 AEC 参考通道：播放 24k → AFE 要的 16k。
+       esp-sr 的 AEC 只支持 16kHz，且参考必须与麦克风同采样率，
+       所以不能直接拿 codec_->OutputData 的 24k PCM 当参考。 */
+    if (codec->output_sample_rate() != 16000) {
+        esp_ae_rate_cvt_cfg_t ref_cfg = RATE_CVT_CFG(
+            codec->output_sample_rate(), ESP_AUDIO_SAMPLE_RATE_16K, ESP_AUDIO_MONO);
+        auto ref_ret = esp_ae_rate_cvt_open(&ref_cfg, &aec_ref_resampler_);
+        if (aec_ref_resampler_ == nullptr) {
+            ESP_LOGW(TAG, "Failed to create AEC reference resampler, error code: %d", ref_ret);
         }
     }
 
@@ -180,17 +195,20 @@ void AudioService::Start() {
     //     时机在 StateMachine: connecting -> listening，即用户语音唤醒那一瞬。
     //  2) 第一次修法把栈从 16KB 提到 24KB —— 结果音频干脆起不来（语音唤醒不了、
     //     唤醒也不说话）—— 说明在内部 SRAM 里扩栈这条路走不通。
-    //  3) 现在的做法：栈和 TCB 都从 PSRAM 出（板上有 8MB，基本闲置），
-    //     内部 SRAM 一点不占，于是可以放心给到 32KB 余量。
-    //     拿不到 PSRAM 时退回动态创建，保住「至少能用」。
+    //  3) 允许外部任务栈时用 PSRAM 保留 32KB 栈余量；TCB 始终在内部 RAM。
+    //     分配失败时退回动态创建，保住「至少能用」。
     constexpr uint32_t kOpusStackBytes = 2048 * 16;   // 32KB
-    void* stack_buf = heap_caps_malloc(kOpusStackBytes, MALLOC_CAP_SPIRAM);
-    // ⚠️ TCB 绝对不能放 PSRAM！FreeRTOS 会断言：
-    //   assert failed: xTaskCreateStaticPinnedToCore
-    //     freertos_tasks_c_additions.h:300 (xPortCheckValidTCBMem(pxTaskBuffer))
-    // 这条约束只针对 TCB，栈是可以放 PSRAM 的（xPortCheckValidStackMem 允许）。
-    // 我第一版把两块都丢进 PSRAM，结果每次启机必崩、无限重启 —— 别再犯。
-    void* task_buf = heap_caps_malloc(sizeof(StaticTask_t), MALLOC_CAP_INTERNAL);
+#if CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM
+    constexpr uint32_t kOpusStackCaps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    constexpr const char* kOpusStackMemory = "PSRAM";
+#else
+    // Classic ESP32 defaults to internal stacks because of ROM/cache restrictions.
+    constexpr uint32_t kOpusStackCaps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    constexpr const char* kOpusStackMemory = "internal RAM";
+#endif
+    void* stack_buf = heap_caps_malloc(kOpusStackBytes, kOpusStackCaps);
+    // FreeRTOS requires the TCB to remain in internal, byte-accessible RAM.
+    void* task_buf = heap_caps_malloc(sizeof(StaticTask_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (stack_buf != nullptr && task_buf != nullptr) {
         opus_codec_task_handle_ = xTaskCreateStaticPinnedToCore(
             [](void* arg) {
@@ -204,16 +222,20 @@ void AudioService::Start() {
                      彩灯(3)/AFE(3)都低还到处漂，解码这种每 60ms 一帧的硬实时
                      活被随意挤占。core1 与 LVGL(prio1) 同核：LVGL 压不过它；
                      core0 留给 audio_input(prio8)+WiFi。 */
-        ESP_LOGI(TAG, "opus_codec 栈已落在 PSRAM (%u B)，内部 SRAM 不占",
+        ESP_LOGI(TAG, "opus_codec stack in %s (%u B)", kOpusStackMemory,
                  (unsigned)kOpusStackBytes);
         return;
     }
-    ESP_LOGW(TAG, "PSRAM 分配失败，opus_codec 栈退回内部 RAM (16KB)");
-    xTaskCreate([](void* arg) {
+    heap_caps_free(stack_buf);
+    heap_caps_free(task_buf);
+    ESP_LOGW(TAG, "%s allocation failed, opus_codec stack falling back to internal RAM (16KB)",
+             kOpusStackMemory);
+    const BaseType_t result = xTaskCreate([](void* arg) {
         AudioService* audio_service = (AudioService*)arg;
         audio_service->OpusCodecTask();
         vTaskDelete(NULL);
     }, "opus_codec", 2048 * 8, this, 5, &opus_codec_task_handle_);
+    ESP_ERROR_CHECK(result == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
 }
 
 void AudioService::Stop() {
@@ -227,6 +249,7 @@ void AudioService::Stop() {
     {
         std::lock_guard<std::mutex> lock(audio_queue_mutex_);
         ++playback_generation_;
+        codec_->FlushOutput(playback_generation_);
         audio_encode_queue_.clear();
         audio_decode_queue_.clear();
         audio_playback_queue_.clear();
@@ -433,6 +456,7 @@ void AudioService::AudioOutputTask() {
            用于判断"断档期间有没有收到包"。 */
         static uint32_t s_last_out_ms = 0;
 
+        const uint32_t output_generation = playback_generation_;
         output_in_flight_ = true;
         audio_queue_cv_.notify_all();
         lock.unlock();
@@ -524,7 +548,41 @@ void AudioService::AudioOutputTask() {
             }
         }
 
-        codec_->OutputData(task->pcm);
+        /* ── 2026-11-19 软件 AEC 参考 ──────────────────────────────────
+           必须在 OutputData **之前**取：这一刻 task->pcm 就是接下来
+           几十毫秒会从喇叭出来的声音。写完 I2S 再取就变成"已经发出去的
+           声音"，参考会超前一个 DMA，AEC 会拿错位的信号去减 → 把用户
+           的声音也消掉。降采样到 16k 后压进引擎的参考 FIFO。 */
+        /* 一次性体检：报告三个前置条件的真实取值，定位"参考从没入队"。 */
+        {
+            static bool s_first_ref_probe = false;
+            if (!s_first_ref_probe) {
+                s_first_ref_probe = true;
+                ESP_LOGI(TAG, "AEC ref 路径：resampler=%p engine_init=%d engine=%p pcm=%u",
+                         (void*)aec_ref_resampler_, (int)audio_engine_initialized_,
+                         (void*)audio_engine_.get(), (unsigned)task->pcm.size());
+            }
+        }
+        if (aec_ref_resampler_ != nullptr && audio_engine_initialized_ && audio_engine_ != nullptr) {
+            std::lock_guard<std::mutex> ref_lock(aec_ref_mutex_);
+            uint32_t ref_target = 0;
+            esp_ae_rate_cvt_get_max_out_sample_num(aec_ref_resampler_, task->pcm.size(), &ref_target);
+            if (ref_target > 0) {
+                /* 只有 audio_output 这一个任务走这段，静态缓冲够用，别每帧 new */
+                static std::vector<int16_t> s_ref_pcm;
+                s_ref_pcm.resize(ref_target);
+                uint32_t ref_actual = ref_target;
+                esp_ae_rate_cvt_process(aec_ref_resampler_, (esp_ae_sample_t)task->pcm.data(),
+                                        task->pcm.size(), (esp_ae_sample_t)s_ref_pcm.data(),
+                                        &ref_actual);
+                audio_engine_->PushPlaybackReference(s_ref_pcm.data(), ref_actual);
+            }
+        }
+
+        /* 2026-11-21：OutputData 已改成收裸指针，直接喂 PSRAM 里的 PCM。
+           原来这里为了套 std::vector 签名要拷一块 2.9KB 的内部缓冲 —— 现在整个删掉，
+           内部 SRAM 直接省 2.9KB，还少一次每帧 memcpy。 */
+        codec_->OutputData(task->pcm.data(), task->pcm.size(), output_generation);
 
         {
             auto cost_ms = (uint32_t)std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -636,7 +694,7 @@ void AudioService::OpusCodecTask() {
                     if (decoder_sample_rate_ != codec_->output_sample_rate() && output_resampler_ != nullptr) {
                         uint32_t target_size = 0;
                         esp_ae_rate_cvt_get_max_out_sample_num(output_resampler_, task->pcm.size(), &target_size);
-                        std::vector<int16_t> resampled(target_size);
+                        PcmVector resampled(target_size);   // 2026-11-21：跟随 task->pcm 走 PSRAM
                         uint32_t actual_output = target_size;
                         esp_ae_rate_cvt_process(output_resampler_, (esp_ae_sample_t)task->pcm.data(), task->pcm.size(),
                                                 (esp_ae_sample_t)resampled.data(), &actual_output);
@@ -696,8 +754,68 @@ void AudioService::OpusCodecTask() {
                    **连续帧确认**：必须连续 kUplinkGateConfirmFrames 帧（60ms/帧）
                    都高于门限才放行，中途掉一帧就清零重新数。真人开口 300ms+
                    稳过 3 帧；一声咳嗽/关门/回声尖峰只有 1 帧，打断不了。 */
-                   static constexpr double kUplinkGateRms = 340.0;
-                   static constexpr uint8_t kUplinkGateConfirmFrames = 3;   /* 180ms */
+                   /* ⚠️ 2026-11-19 第三轮（用户实测：开语音打断后「没说话它自己
+                      就进聆听」= 被自己的喇叭回声打断）：本板**根本没有 AEC 参考通道**。
+                      · codec 是 NoAudioCodecSimplex（no_audio_codec.cc:80 duplex_=false，
+                        单声道 MIC，没有回采/参考脚）
+                      · afe_audio_engine.cc:183 `aec_init = codec_->input_reference()`
+                        恒为 false；:341 那句 "Device AEC requires a playback
+                        reference channel" 就是这件事
+                      · 开机日志印证：`Input PCM Config: total 1 channels
+                        (1 microphone, 0 playback)`，`AFE Pipeline: [input] ->
+                        |VAD| -> |WakeNet|` —— 管线里连 AEC 这一级都不存在
+                      也就是说 AI 说话时喇叭声是**原音量**进上行的。连续帧确认
+                      对「连续回声」无效（回声不是尖峰，是持续的），只能靠音量
+                      硬挡 —— 所以必然在「太灵敏」和「喊不动」之间摆。
+                      本轮按用户要求 340/3帧 → 1200/5帧(300ms)：真人贴近说话 RMS
+                      通常 3000+，回声经喇叭-空气-麦克风衰减后一般 <1000。
+                      回调方向：喊了没反应 → 1000；还是灵敏 → 1500。
+                      ⚠️ 这是治标。根治要给 AFE 喂软件参考通道（未做）。 */
+                   /* ⚠️ 2026-11-19 第四轮（用户反馈「打断很费劲」）：
+                      增益改回 >>16 后实测（_boot_e.txt / _boot_f.txt）：
+                        · AI 说话时的喇叭回声：hist500=52,9,2,0,0,0,0，max=1169
+                          → 典型值 <500，偶发尖峰 1169，卡在 1200 门限下沿
+                        · 用户喊话：max=8990，>1500 的帧约 16 帧
+                      **问题不在门限，在 5 帧连续确认**：增益降 24dB 后音节间隙
+                      的帧 RMS 会掉到 1200 以下 → gate_hot_frames_ 清零 → 永远
+                      凑不满 5 帧（旧 >>12 时电平 ×16，间隙也在门限之上所以没事）。
+                      改 5 → 2（120ms）：回声帧大多 <500，不会连中 2 帧；
+                      人声只要连中 2 帧就放行，打断成功率大幅回升。
+                      门限 1200 先不动（回声 max 1169），若仍偶发被自己打断 → 1400。 */
+                   /* ⚠️ 2026-11-19 第五轮（AEC 上线后重新标定）：1200 → 900。
+                      AEC 进管线后实测（_aec_live2.txt，播放 30 秒 501 帧）：
+                      hist500=474,27,0,0,0,0,0，max=751 —— 回声 95% 的帧压到 500
+                      以下，最高 751（改 AEC 前是 783~1169）。回声基线降下来，
+                      门限就跟着降，让正常说话能过。
+                      900 对回声最高值 751 留 20% 余量，配合 2 帧确认足够。
+                      回调方向：又被自己喇叭打断 → 1000/1100；还是打不断 → 800。 */
+                   /* 2026-11-19 第六轮：900/2帧 → 800/3帧。
+                      实测正常距离说话 RMS≈750、喇叭回声最高 751，两者几乎相等
+                      （_test2.txt）。AEC 参考已从 120ms 收到 90ms、滤波器 6→8，
+                      预期回声能掉到 600 附近；门限跟着落 800，并用 3 帧（180ms）
+                      确认把偶发的回声尖峰挡在外面。
+                      判读：正常说话能过 → 成功；AI 频繁自己停 → 门限回 900。 */
+                   /* 2026-11-19 第七轮：800 → 450（_live90e.txt 实测）。
+                      90ms 参考 + filter_length 8 之后，回声已经压得非常干净：
+                      播放 18 秒共 304 帧，hist500=302,2,0,0,0,0,0、max=518，
+                      即回声基线基本 <400、极端值 518。
+                      但同一段里用户正常音量说「停一下」也只有 ~518，结果
+                      304 帧全部 suppressed、passed=0 —— 门限 800 把人声和回声
+                      一起挡在外面，服务器一句插话都没收到，表现为「完全打不断」。
+                      450 卡在「回声典型值 <400」和「人声峰值 518」之间；回声要
+                      连续 3 帧(180ms) 都 >450 才可能误触发，而 304 帧里只有 2 帧
+                      进过 500~1000 桶，概率很低。
+                      回调方向：又被自己喇叭打断 → 500/550；仍打不断 → 400。 */
+                   /* ⚠️ 2026-11-20 第十轮（用户实测「音量 60 还是自己打断」）：
+                      450 → 700。上一版门限没动、只加了"说话期间播放压 50%"，
+                      用户实测仍被自己打断 → 说明回声/漏音比估计的大，
+                      门限必须一起抬。700 的判读：
+                        · 回声（音量 60 再压一半）预计 250~400 → 被挡住；
+                        · 正常说话 600~1500 → 需要连中 2 帧 (120ms) 才放行。
+                      回调方向：还被自己打断 → 800/900 或把 kSpeakingOutputScale
+                                  降到 0.4；喊了打不断 → 600。 */
+                   static constexpr double kUplinkGateRms = 700.0;
+                   static constexpr uint8_t kUplinkGateConfirmFrames = 2;   /* 120ms */
                 /* ── 2026-11-07 上行静音门限（AI 回话碎段根治）──
                    现象：AI 说话被服务器切成一段一段（两个通道都复现，
                    日志见 WS 收到服务器 0x8 关闭帧）。机理：喇叭声的 AEC
@@ -712,9 +830,45 @@ void AudioService::OpusCodecTask() {
                         acc += (int64_t)s * s;
                     }
                     const double rms = sqrt((double)acc / (double)task->pcm.size());
+                    /* ── 2026-11-19 诊断（只统计，不改行为）─────────────────
+                       目的：判断「喇叭回声」和「真人说话」能不能靠音量分开。
+                       1200/5帧 实测 still 24 帧连续过闸 → 需要知道回声到底多大。
+                       每次 TTS 结束在 SetUplinkSuppress(false) 打一张分桶表：
+                         · 若回声集中在低桶（<2000）、你喊话落在高桶（>4000）→ 中间有空隙，
+                           阈值定在空隙里就能用，不必上软件 AEC；
+                         · 若回声桶一路铺到 4000+ → 音量门限彻底没戏，必须做参考通道。 */
+                    {
+                        const int bucket = std::min(6, (int)(rms / 500.0));
+                        gate_hist_[bucket]++;
+                        if ((uint32_t)rms > gate_rms_max_) {
+                            gate_rms_max_ = (uint32_t)rms;
+                        }
+                    }
                     /* 连续帧确认：低于门限立刻清零；高于门限要连中 N 帧才开口。
-                       前 N-1 帧仍然发静音 —— 宁可慢 180ms 让真人开口，也不让
-                       单帧回声尖峰把 AI 的话掐掉。 */
+                       前 N-1 帧仍然发静音 —— 宁可慢 300ms 让真人开口，也不让
+                       单帧回声尖峰把 AI 的话掐掉。
+                       ⚠️ 2026-11-19 第八轮：把 AFE 的 VAD 也当成「过线」。
+                       实测（_live450.txt）门限已经降到 450，回声 max 609、
+                       人声峰值也只有 609，两者完全重叠 —— 纯能量门限只能二选
+                       一：要么挡住人（passed=0），要么放回声（服务器自己停）。
+                       voice_detected_ 来自 AEC **之后**的 WebRTC VAD，是模型级
+                       判断，回声残余通常不会被判成语音。所以改成：
+                         「能量过线」或「VAD 判有人在说话」→ 计入连续帧。
+                       代价是若 VAD 被回声骗到，会退化成全放行；日志里的
+                       vad= 就是用来抓这件事的（它等于 passed 且 RMS 全低于
+                       门限 = VAD 在替回声开门）。 */
+                    /* ⚠️⚠️ 2026-11-20 第十一轮（日志证据，决定性）：
+                       上一版门限 700 + VAD 放行，实测日志：
+                         suppressed=54 passed=13 vad=12 | hist500=64,3,0,0,0,0,0 | max=705
+                       → 64 帧回声全压在 500 以下，能量门限本来挡得很好；
+                          漏出去的 13 帧里有 12 帧是**VAD 说"有人在说话"**放行的。
+                       服务器拿这 ~720ms 回声做 ASR，识别出「两个。」「我听说，那你。」
+                       并当成用户插话 → TTS 被掐掉（日志里 tts stop 出现在逗号处）。
+                       结论：**VAD 会被喇叭回声骗**，它不能当放行依据。
+                       所以这里改回纯能量判定，门槛 700 不动。
+                       回调方向：还被自己打断 → 800/900 或 kSpeakingOutputScale 0.4；
+                                 喊了打不断 → 600。
+                       （gate_vad_passed_ 现在恒为 0，保留只为日志格式不变。） */
                     bool allow = false;
                     if (rms < kUplinkGateRms) {
                         gate_hot_frames_ = 0;
@@ -779,14 +933,27 @@ void AudioService::OpusCodecTask() {
 
 void AudioService::SetUplinkSuppress(bool suppress) {
     gate_hot_frames_ = 0;   /* 每次开关闸都从零开始数连续帧，别带上一次的残留 */
+    if (suppress) {
+        /* 开闸（新的一段 TTS）：诊断直方图清零，保证一张表只对应这一段 */
+        for (auto& v : gate_hist_) {
+            v = 0;
+        }
+        gate_rms_max_ = 0;
+    }
     if (!suppress && (gate_suppressed_ > 0 || gate_passed_ > 0)) {
         /* 每次关闭（AI 说完/被打断）打一条：如果 suppressed 为 0 = 门限
            没拦到任何回声（说明残余回声 RMS 全部高于门限 → 门限值偏低，
-           服务器仍会误判）；passed 远大于 suppressed = 大量帧在放行。 */
-        ESP_LOGI(TAG, "uplink gate: suppressed=%u passed=%u (threshold check)",
-                 gate_suppressed_, gate_passed_);
+           服务器仍会误判）；passed 远大于 suppressed = 大量帧在放行。
+           2026-11-19 增加 hist：每桶 500（0-500 / 500-1000 / ... / 3000+），
+           与 max 一起用来判断回声与说话声之间有没有空隙可放阈值。 */
+        ESP_LOGI(TAG,
+                 "uplink gate: suppressed=%u passed=%u vad=%u | hist500=%u,%u,%u,%u,%u,%u,%u | max=%u",
+                 gate_suppressed_, gate_passed_, gate_vad_passed_,
+                 gate_hist_[0], gate_hist_[1], gate_hist_[2], gate_hist_[3],
+                 gate_hist_[4], gate_hist_[5], gate_hist_[6], gate_rms_max_);
         gate_suppressed_ = 0;
         gate_passed_ = 0;
+        gate_vad_passed_ = 0;
     }
     uplink_suppress_.store(suppress);
 }
@@ -830,7 +997,10 @@ void AudioService::SetDecodeSampleRate(int sample_rate, int frame_duration) {
 void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t>&& pcm) {
     auto task = std::make_unique<AudioTask>();
     task->type = type;
-    task->pcm = std::move(pcm);
+    /* 2026-11-21：AudioTask::pcm 已改为 PSRAM 分配（PcmVector），
+       而音频引擎回调给的是默认 std::vector，两者不能 move → 这里拷一次。
+       上行帧只有 960 样本（1.9KB），一次 memcpy 的代价可以忽略。 */
+    task->pcm.assign(pcm.begin(), pcm.end());
 
     uint32_t dropped_total = 0;
     {
@@ -894,6 +1064,8 @@ bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> pa
     if (service_stopped_.load()) {
         return false;
     }
+    /* 2026-11-20：记下"最近一次收到下行音频"的时刻，供 IsPlaybackSettled 判断 */
+    last_downlink_time_ = std::chrono::steady_clock::now();
     playback_drained_notified_ = false;
     audio_decode_queue_.push_back(std::move(packet));
     audio_queue_cv_.notify_all();
@@ -924,7 +1096,9 @@ const std::string& AudioService::GetLastWakeWord() const {
 
 std::unique_ptr<AudioStreamPacket> AudioService::PopWakeWordPacket() {
     auto packet = std::make_unique<AudioStreamPacket>();
-    if (audio_engine_ && audio_engine_->GetWakeWordOpus(packet->payload)) {
+    std::vector<uint8_t> opus;
+    if (audio_engine_ && audio_engine_->GetWakeWordOpus(opus)) {
+        packet->payload.assign(opus.begin(), opus.end());
         return packet;
     }
     return nullptr;
@@ -960,7 +1134,17 @@ void AudioService::EnableVoiceProcessing(bool enable) {
         if (!InitializeAudioEngine()) {
             return;
         }
-        ResetDecoder();
+        /* ⚠️ 2026-11-20 丢最后一个字：这里原来无条件 ResetDecoder()，会把
+           还没播的句尾整段扔掉（generation 一变，正在解码的那帧也作废）。
+           开麦本身不需要清播放队列 —— 只有确认真的播完了才顺手复位状态；
+           还在路上的音频就让它照常播完再进聆听。
+           「必须立刻静音」的场景（打断/切换）走 AbortSpeaking/ResetDecoder，
+           不经过这里，行为不变。 */
+        if (IsPlaybackSettled()) {
+            ResetDecoder();
+        } else {
+            ESP_LOGW(TAG, "开麦时仍有未播音频，跳过 ResetDecoder（保住句尾）");
+        }
         audio_input_need_warmup_ = true;
         {
             std::lock_guard<std::mutex> lock(input_resampler_mutex_);
@@ -1042,6 +1226,25 @@ bool AudioService::IsPlaybackIdle() {
     return IsPlaybackDrainedLocked();
 }
 
+/* 2026-11-20 丢最后一个字修复（用户复现："偶尔丢最后一个字"）。
+   根因链：tts stop 到达 → 进 listening → StartListeningAudio →
+   EnableVoiceProcessing(true) → ResetDecoder() 清空 decode/playback 队列并
+   ++playback_generation_。队列是否"空"用 IsPlaybackIdle() 判断，而服务端
+   是分批推流（实测批间隔 0.6~1.0s，日志里还有 64s 级断流），批与批之间的
+   空档会被误判成"已播完"，随后 100~300ms 到的那几包（正是句尾）被作废。
+   这里加"静默期"：队列空 + 最近 quiet_ms 没收到新包，才算真的播完。
+   ⚠️ 代价：每轮答完到开麦最多多等一个静默期（主循环本来 500ms 一轮）。 */
+bool AudioService::IsPlaybackSettled(int quiet_ms) {
+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    if (!IsPlaybackDrainedLocked() || !codec_->IsOutputIdle()) {
+        return false;
+    }
+    const auto quiet = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - last_downlink_time_)
+                           .count();
+    return quiet >= quiet_ms;
+}
+
 void AudioService::ResetDecoder() {
     bool notify_drained = false;
     {
@@ -1063,6 +1266,7 @@ void AudioService::ResetDecoder() {
         jitter_priming_ = true;
 
         ++playback_generation_;
+        codec_->FlushOutput(playback_generation_);
         std::unique_lock<std::mutex> decoder_lock(decoder_mutex_);
         if (opus_decoder_ != nullptr) {
             esp_opus_dec_reset(opus_decoder_);
@@ -1103,10 +1307,22 @@ void AudioService::CheckAndUpdateAudioPowerState() {
         xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_INPUT_STOP_REQUEST);
     }
     if (output_elapsed > AUDIO_POWER_TIMEOUT_MS && codec_->output_enabled()) {
-        // Keep TX clock when duplex RX is active; otherwise RX may stall on some boards.
-        if (!(codec_->duplex() && codec_->input_enabled())) {
-            codec_->EnableOutput(false);
-        }
+        /* ── 2026-11-20 修 A（用户定案）：待机不再关 I2S TX ────────────────
+           Why: 以前 15 秒没播放就 EnableOutput(false)，下次唤醒播第一帧时再
+                EnableOutput(true) —— i2s_channel_disable/enable 的启停冲击会
+                在喇叭上"哒"一声。用户实测规律完全吻合：静置超过 15 秒再叫醒
+                必响，刚退出马上再叫醒不响。
+           How: TX 常开，改成每秒喂 10ms 静音"保活"。
+                · DMA 里只剩这段 0，不会再循环吐出上一段对话音频；
+                · 没有通道启停，就没有 pop；
+                · 代价只有待机多几毫安（原来那点省电换一声"哒"不值）。
+           ⚠️ 写静音走 OutputData（public），Write 是 protected 调不到；
+              10ms 的写入最多阻塞 esp_timer 任务 10ms，可接受。
+           ⚠️ 别删下面那个 esp_timer_stop 条件：输出现在恒为 enabled，
+              定时器会一直跑（这是保活需要的），条件留着没副作用。 */
+        static std::vector<int16_t> s_keepalive_silence(
+            static_cast<size_t>(codec_->output_sample_rate()) / 100);   // 10ms 静音
+        codec_->OutputData(s_keepalive_silence.data(), s_keepalive_silence.size());
     }
     if (!codec_->input_enabled() && !codec_->output_enabled()) {
         esp_timer_stop(audio_power_timer_);
@@ -1155,11 +1371,18 @@ bool AudioService::InitializeAudioEngine() {
     if (audio_engine_initialized_) {
         return true;
     }
+    /* ⚠️ 2026-11-21：必须在 Initialize() **之前**把 AEC 意向传下去。
+       原来只在 Initialize() 之后调，于是创建 AFE 时 device_aec_enabled_ 还是
+       false —— 一旦 aec_init 改成按开关决策，AEC 就永远建不出来。
+       EnableDeviceAec 在 afe_data_ 为空时只记标记、不做动作（UpdateAecState
+       第 579 行有 null 保护），所以提前调是安全的。 */
+    audio_engine_->EnableDeviceAec(device_aec_enabled_);
     if (!audio_engine_->Initialize(codec_, OPUS_FRAME_DURATION_MS, models_list_)) {
         ESP_LOGE(TAG, "Failed to initialize audio engine");
         return false;
     }
     audio_engine_initialized_ = true;
+    /* 保留：此时才真正生效（幂等） */
     audio_engine_->EnableDeviceAec(device_aec_enabled_);
     return true;
 }

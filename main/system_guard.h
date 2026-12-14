@@ -20,5 +20,11 @@ void SystemGuardInit();
 void SystemGuardNotifyMain();
 void SystemGuardNotifyLvgl();
 
+/* 2026-11-21 取证用：登记主任务「当前正在做哪一步」。
+   任务表只能证明 main 是 BLOCKED，看不出卡在哪个调用上；这里由主循环在
+   每个可能阻塞的阶段前打一个标记，看门狗触发时把标记连同停留时长一起打出来，
+   就能直接定位到具体阶段。纯观测，没有行为影响。 */
+void SystemGuardSetMainStage(const char* stage);
+
 /* 供网页 /api 侧查询最近一次看门狗事件（没触发过返回 "none"） */
 const char* SystemGuardLastEvent();

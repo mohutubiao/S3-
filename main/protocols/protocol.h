@@ -7,11 +7,14 @@
 #include <string>
 #include <vector>
 
+#include "psram_allocator.h"
+
 struct AudioStreamPacket {
     int sample_rate = 0;
     int frame_duration = 0;
     uint32_t timestamp = 0;
-    std::vector<uint8_t> payload;
+    // Small queued Opus packets must not consume the internal heap before PSRAM.
+    std::vector<uint8_t, PsramAllocator<uint8_t>> payload;
 };
 
 struct BinaryProtocol2 {

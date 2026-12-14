@@ -12,6 +12,7 @@
 #include <freertos/task.h>
 #include <freertos/event_groups.h>
 #include <esp_timer.h>
+#include "psram_allocator.h"
 #include <model_path.h>
 #include "esp_audio_enc.h"
 #include "esp_opus_enc.h"
@@ -46,7 +47,15 @@
    —— 解码队列被这行卡住，蓄水等到超时也只够 360ms。跟着目标一起放宽到 10 帧
    （600ms；每帧 2.8KB，多占约 11KB PSRAM）。 */
 #define MAX_PLAYBACK_TASKS_IN_QUEUE 10
-#define MAX_DECODE_PACKETS_IN_QUEUE (2400 / OPUS_FRAME_DURATION_MS)
+/* 2026-11-17 吞字修复：40 包（2.4s）→ 100 包（6s）。
+   实测证据（烧入 600ms 抖动缓冲那版）：
+     服务端停顿 5059ms 后一次性补发，紧接着
+     "解码队列满，丢弃下行包" 累计 81 包 ≈ 4.86 秒音频被直接丢掉，
+     用户听到的就是"某几个字没了 / 跳过一段"。
+   2.4s 的队列装不下 4.86s 的补发量，必须放大到 6s 才能全收下。
+   代价：约 +15KB（opus 压缩包，每包约 250B；当前 free sram 约 51KB）。
+   回滚：改回 2400。 */
+#define MAX_DECODE_PACKETS_IN_QUEUE (6000 / OPUS_FRAME_DURATION_MS)
 #define MAX_SEND_PACKETS_IN_QUEUE (2400 / OPUS_FRAME_DURATION_MS)
 #define AUDIO_TESTING_MAX_DURATION_MS 10000
 #define MAX_TIMESTAMPS_IN_QUEUE 3
@@ -92,6 +101,8 @@ struct AudioServiceCallbacks {
 };
 
 
+using PcmVector = std::vector<int16_t, PsramAllocator<int16_t>>;
+
 enum AudioTaskType {
     kAudioTaskTypeEncodeToSendQueue,
     kAudioTaskTypeEncodeToTestingQueue,
@@ -100,7 +111,7 @@ enum AudioTaskType {
 
 struct AudioTask {
     AudioTaskType type;
-    std::vector<int16_t> pcm;
+    PcmVector pcm;      // 2026-11-21：从内部 SRAM 改为 PSRAM（见 PsramAllocator 注释）
     uint32_t timestamp = 0;
 };
 
@@ -126,6 +137,10 @@ public:
     bool IsVoiceDetected() const { return voice_detected_; }
     bool IsIdle();
     bool IsPlaybackIdle();
+    /* 2026-11-20 丢字修复：IsPlaybackIdle() 只是"此刻队列空"的瞬时快照，
+       服务端分批推流（批间停 0.6~1.0s）时会在空档里误判"已播完"。
+       这个版本额外要求"最近 quiet_ms 内没有新的下行音频包"才算真的播完。 */
+    bool IsPlaybackSettled(int quiet_ms = 250);
     bool IsWakeWordRunning() const { return xEventGroupGetBits(event_group_) & AS_EVENT_WAKE_WORD_RUNNING; }
     bool IsAudioProcessorRunning() const { return xEventGroupGetBits(event_group_) & AS_EVENT_AUDIO_PROCESSOR_RUNNING; }
     bool IsAfeWakeWord();
@@ -145,6 +160,15 @@ public:
        一声关门、一声咳嗽都只有 1 帧，凑不满 N 帧，不会打断 AI。
        真人开口通常持续 300ms 以上，3 帧（180ms）稳过。 */
     uint8_t gate_hot_frames_ = 0;
+    /* 2026-11-19 诊断：一段 TTS 内上行 PCM 的 RMS 分布（每桶 500，最后一桶 3000+）。
+       用来判断「回声」和「真人说话」能不能靠音量分开 —— 决定是调阈值还是上 AEC。 */
+    uint32_t gate_hist_[7] = {};
+    uint32_t gate_rms_max_ = 0;      /* 该窗口内出现的最大 RMS */
+    /* 2026-11-19 第八轮：靠「AFE 的 VAD 判语音」放行，不再单纯依赖能量。
+       AEC 生效后回声压到 300~600，人声也在同一区间，纯能量门限必然二选一：
+       要么挡住人，要么放回声。VAD 是 AEC 之后的模型级判断，能分开这两者。
+       这里只记录「由 VAD 单独放行」的帧数，便于判断 VAD 会不会被回声骗。 */
+    uint32_t gate_vad_passed_ = 0;
     void EnableAudioTesting(bool enable);
     void EnableDeviceAec(bool enable);
 
@@ -168,6 +192,10 @@ private:
     std::mutex input_resampler_mutex_;
     esp_ae_rate_cvt_handle_t input_resampler_ = nullptr;
     esp_ae_rate_cvt_handle_t output_resampler_ = nullptr;
+    /* 2026-11-19 软件 AEC 参考：播放是 24k，AFE 只吃 16k，
+       这里单独一条 24k→16k 通道，别去动 output_resampler_。 */
+    esp_ae_rate_cvt_handle_t aec_ref_resampler_ = nullptr;
+    std::mutex aec_ref_mutex_;
     
     // Encoder/Decoder state
     int encoder_sample_rate_ = 16000;
@@ -210,8 +238,21 @@ private:
        —— 用户实测「还是卡、而且段落延迟更长」。
        所以延迟优先：下限压到 120ms（2 帧），上限 400ms，
        只在真的断过（>90ms 洞）时才小幅加码。 */
-    static constexpr int kJitterMinMs = 120;
-    static constexpr int kJitterMaxMs = 400;
+    /* 2026-11-17 第四轮：600ms 上限已实测并把 gmax 从 1255ms 压到 546~796ms，
+       但治不了服务端 1.5s 级的长停顿，且每轮开口多等 200ms —— 用户判定
+       "只是把卡顿挪成延迟"，按用户要求**退回 400ms**。
+       结论留档：继续在缓冲上加码没有意义，方向应转到 WiFi/PSRAM 侧。 */
+    /* 2026-11-20 用户定案：**延迟清零，不要用延迟换连续**。
+       上下文：缓冲一路从 120 → 400 →（试过 600）→ 800 往上加，每次都只是
+       把"断一下"换成"每句多等几百毫秒"，用户明确否掉这个代价，要求对齐
+       原厂固件（上游根本没有抖动缓冲，解码完就喂 I2S）。
+       所以下限和上限全部压到 0：jitter_target_ms_ 恒 0，
+       · 断流时 `jitter_target_ms_ < kJitterMaxMs` 不成立 → 不再加码；
+       · 每轮 ResetDecoder 的回落判断也不成立 → 不会漂移；
+       · 蓄水阶段 need = max(1, 0/帧长) = 1 帧，队列里有帧就开播。
+       结果就是上游行为：最小延迟，网络空洞时如实断音（不再拖长开口）。 */
+    static constexpr int kJitterMinMs = 0;
+    static constexpr int kJitterMaxMs = 0;
     int jitter_target_ms_ = kJitterMinMs;
     bool jitter_priming_ = false;      // true = 本轮还没开口，正在蓄水
     bool jitter_turn_had_gap_ = false; // 本轮是否发生过断流（用于自适应调整）
@@ -232,6 +273,8 @@ private:
     esp_timer_handle_t audio_power_timer_ = nullptr;
     std::chrono::steady_clock::time_point last_input_time_;
     std::chrono::steady_clock::time_point last_output_time_;
+    /* 2026-11-20：最近一次收到下行音频包的时刻（IsPlaybackSettled 用） */
+    std::chrono::steady_clock::time_point last_downlink_time_{};
 
     void AudioInputTask();
     void AudioOutputTask();

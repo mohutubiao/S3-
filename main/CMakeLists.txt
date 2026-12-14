@@ -901,6 +901,10 @@ file(GLOB BOARD_SOURCES
 # 只在正辰 cam 板启用：emote_imgs.c 源文件 8.4MB（编译后约 1.5MB 数据），
 # 给别的板子白编译一遍太慢。
 if(BOARD_DIR STREQUAL "zhengchen/cam" OR BOARD_DIR STREQUAL "zhengchen/1.54tft-dafeiyu")
+    # 2026-11-20 注：板级目录下的 *.cc 由上面的 file(GLOB BOARD_SOURCES) 收集
+    # （reminder.cc 定时提醒就是靠它进来的）。GLOB 没带 CONFIGURE_DEPENDS，
+    # 新增文件后如果没重新 cmake，会报 undefined reference —— 改这个文件的
+    # mtime 就是为了强制 reconfigure，别删这行注释。
     list(APPEND SOURCES
         "${PROJECT_DIR}/_emotes/emote_imgs.c"
         "${PROJECT_DIR}/_emotes/pet_emotes.c"
@@ -935,6 +939,14 @@ endif()
 if (CONFIG_USE_ESP_BLUFI_WIFI_PROVISIONING)
     list(APPEND SOURCES "boards/common/blufi.cpp")
 endif ()
+
+#——————————————— SH远程唤醒部分：平台接入服务源码 ———————————————
+# 由 menuconfig 的 SHWSSP_DEVICE_SERVICE 控制；协议（官方/开源）在编译期由
+# SHWSSP_PROTOCOL 决定，两份逻辑共用同一个 shwssp_device_service.cc。
+if (CONFIG_SHWSSP_DEVICE_SERVICE)
+    list(APPEND SOURCES "shwssp_device_service.cc")
+endif ()
+#———————————————————————————————————————————————
 # Select language directory according to Kconfig
 if(CONFIG_LANGUAGE_ZH_CN)
     set(LANG_DIR "zh-CN")
@@ -1138,6 +1150,23 @@ idf_component_register(SRCS ${SOURCES}
                         xiaozhi-fonts
                         ${MAIN_PRIV_REQUIRES_EXTRA}
                     )
+
+# 2026-11-17 天气时钟四季背景图（240x240 RGB565 小端，每张 115200 B）。
+# 直接烧进 flash（.rodata），运行时不占 RAM；wx_scene.c 按季节 memcpy 到底图缓冲。
+# 两款大飞鱼共用 240x240 天气画布和四季背景；其他板型不嵌入。
+if(NOT CMAKE_BUILD_EARLY_EXPANSION AND
+   (CONFIG_BOARD_TYPE_ZHENGCHEN_1_54TFT_DAFEIYU OR CONFIG_BOARD_TYPE_ZHENGCHEN_CAM))
+    # Board-local transport timing in diag_log.cc; leave SDK/component sources unchanged.
+    target_link_libraries(${COMPONENT_LIB} INTERFACE
+        "-Wl,--wrap=esp_tls_conn_read"
+        "-Wl,--wrap=esp_tls_conn_write"
+        "-Wl,--wrap=mbedtls_net_recv"
+    )
+    foreach(_bg spring summer autumn winter)
+        target_add_binary_data(${COMPONENT_LIB}
+            "boards/zhengchen/1.54tft-dafeiyu/assets/bg_${_bg}.bin" BINARY)
+    endforeach()
+endif()
 
 # 2026-11-05 控制页二维码：qrcodegen 头文件路径已在上面 INCLUDE_DIRS 里追加
 # （不能在 idf_component_register 之后追加，那时变量已被消费）。

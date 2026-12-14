@@ -20,7 +20,7 @@
 #define TAG "RoboFace"
 
 namespace {
-constexpr int kFpsPeriodMs = 33;          /* ~30fps */
+constexpr int kFpsPeriodMs = 66;          /* ~15fps */
 constexpr uint32_t kClockColor = 0xFFFFFF;
 constexpr uint32_t kClockAccent = 0x26D0CE;   /* 极光青，跟脸的渐变同色系 */
 
@@ -175,6 +175,26 @@ RoboFace::RoboFace(lv_obj_t* parent, int screen_w, int screen_h) {
     lv_obj_set_style_text_color(clock_car_, lv_color_hex(kClockAccent), 0);
     lv_obj_align(clock_car_, LV_ALIGN_CENTER, 0, 142);
 
+    // 最后创建，使提示覆盖脸和待机时钟；位置跟随 cam 实际屏幕中心。
+    vol_box_ = lv_obj_create(root_);
+    lv_obj_remove_style_all(vol_box_);
+    lv_obj_set_size(vol_box_, 104, 88);
+    lv_obj_align(vol_box_, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_style_bg_color(vol_box_, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(vol_box_, LV_OPA_70, 0);
+    lv_obj_set_style_radius(vol_box_, 18, 0);
+    lv_obj_set_style_border_width(vol_box_, 1, 0);
+    lv_obj_set_style_border_color(vol_box_, lv_color_hex(0x26D0CE), 0);
+    lv_obj_clear_flag(vol_box_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(vol_box_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(vol_box_, LV_OBJ_FLAG_HIDDEN);
+
+    vol_label_ = lv_label_create(vol_box_);
+    lv_obj_set_style_text_font(vol_label_, &lv_font_montserrat_48, 0);
+    lv_obj_set_style_text_color(vol_label_, lv_color_hex(0xFFFFFF), 0);
+    lv_label_set_text(vol_label_, "--");
+    lv_obj_center(vol_label_);
+
     timer_ = lv_timer_create(TimerCb, kFpsPeriodMs, this);
     lv_timer_pause(timer_);
 }
@@ -259,6 +279,21 @@ void RoboFace::ShowClock(bool on) {
         lv_obj_add_flag(clock_box_, LV_OBJ_FLAG_HIDDEN);
         lv_obj_remove_flag(canvas_, LV_OBJ_FLAG_HIDDEN);
     }
+}
+
+void RoboFace::ShowVolumeHint(int level) {
+    if (vol_box_ == nullptr || vol_label_ == nullptr)
+        return;
+    if (level < 0)
+        level = 0;
+    if (level > 10)
+        level = 10;
+    char buf[8];
+    snprintf(buf, sizeof(buf), "%d", level);
+    lv_label_set_text(vol_label_, buf);
+    lv_obj_remove_flag(vol_box_, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(vol_box_);
+    vol_until_ms_ = t_ms_ + 1500;
 }
 
 void RoboFace::UpdateClockText() {
@@ -366,6 +401,13 @@ void RoboFace::TimerCb(lv_timer_t* t) {
 void RoboFace::Tick() {
     if (!active_) return;
     t_ms_ += kFpsPeriodMs;
+
+    // 时钟与表情共用提示到期处理。
+    if (vol_until_ms_ != 0 && (int32_t)(vol_until_ms_ - t_ms_) <= 0) {
+        vol_until_ms_ = 0;
+        if (vol_box_ != nullptr)
+            lv_obj_add_flag(vol_box_, LV_OBJ_FLAG_HIDDEN);
+    }
 
     if (clock_shown_) {
         const int64_t sec = esp_timer_get_time() / 1000000;

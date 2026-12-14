@@ -19,10 +19,38 @@ struct CarCmd {
     uint16_t ms;         /* 自动停时长 ms（0 = 一直跑到下一条） */
     uint8_t  seq;        /* 包序号 */
     uint8_t  crc;        /* 前 7 字节异或 */
+    /* 2026-11-18 来源：0 = 语音/系统动作，1 = 网页遥控。
+       网页遥控时从机会把舵机停住（双舵机+双电机同吃电流会把车拉成一顿一顿的）。
+       放在 crc 之后，不影响校验，结构体仍是 12 字节。 */
+    uint8_t src;
 };
 
 static_assert(sizeof(CarCmd) == 12,
               "CarCmd 布局必须与 C3 从机 car_cmd_t 一致（默认对齐 = 12 字节）");
+
+/* ── 2026-11-18 车 + 头合并包（网页双摇杆专用）──
+   ⚠️ 为什么要合并：ESP-NOW 连着发两个包时第二个会被覆盖/挤掉。
+   实测同一条 HTTP 请求里先发头包再发车包，从机一个头包都收不到
+   （主机发 163 条，从机收到 0 条）；单发 10Hz 时能收到 60%。
+   合并成一条 16 字节后，一次请求只发一包 —— 物理上不存在"第二个包"。
+   从机收到后自己拆成「车指令 + 头角度」两条内部消息，复用原有逻辑。
+   ⚠️ 与从机 car_cmdh_t 逐字节一致。 */
+#define CAR_CMDH_MAGIC 0x31484d43u /* "CMH1" */
+struct CarCmdHead {
+    uint32_t magic;
+    int8_t steer;
+    int8_t throttle;
+    uint16_t ms;
+    uint8_t seq;
+    uint8_t crc;       /* 前 7 字节异或（与 CarCmd 同规则） */
+    uint8_t src;       /* 0 = 系统，1 = 网页遥控，2 = 线性混控的同步动作 */
+    uint8_t speed_pct; /* 头部舵机速度 30~100，0 = 沿用上次 */
+    uint8_t nod_deg;   /* 0~180 */
+    uint8_t shake_deg; /* 0~180 */
+    uint8_t head_seq;  /* 头角度序号（从机可用来判新旧） */
+    uint8_t reserved;
+};
+static_assert(sizeof(CarCmdHead) == 16, "CarCmdHead 必须与从机 car_cmdh_t 一致（16 字节）");
 
 /* ── 2026-11-12 距离保护配置（主机 → 从机）──
    GY-530（VL53L0X）接在从机上（SCL=GPIO0 / SDA=GPIO10），阈值在主机设，
@@ -91,6 +119,26 @@ struct CarSpeed {
 static_assert(sizeof(CarSpeed) == 12,
               "CarSpeed 必须与从机 car_spd_t 一致（12 字节）");
 
+/* ── 2026-11-18 头部双舵机动作（主机 → 从机）──
+   与从机 car_head_t 逐字节一致。动作由从机本地插值执行（点头/摇头的中间
+   角度不在链路上传），所以链路抖动不会让舵机抖。
+   从机接线：点头 = GPIO6，摇头 = GPIO7（LEDC_TIMER_0 / 50Hz）。
+   ⚠️ 布局是 **16 字节**（4 + 5 + 6 = 15，默认对齐补到 16），
+      别照 CarCmd/CarSpeed 以为是 12 —— 长度不符从机会直接丢包。 */
+#define CAR_HEAD_MAGIC 0x31444148u /* "HAD1" */
+struct CarHead {
+    uint32_t magic;
+    uint8_t action;    /* 0=无 1=点头 2=摇头 3=回中 4=绝对角度 5=随机装饰 6=放松 */
+    uint8_t repeat;    /* 1~5，0 视作 1 */
+    uint8_t speed_pct; /* 30~100；0 = 沿用从机上一次的速度 */
+    uint8_t seq;
+    uint8_t crc;       /* 前 8 字节异或 */
+    uint8_t nod_deg;   /* action=4 时点头绝对角度（0 视作 90） */
+    uint8_t shake_deg; /* action=4 时摇头绝对角度（0 视作 90） */
+    uint8_t reserved[4];
+};
+static_assert(sizeof(CarHead) == 16, "CarHead 必须与从机 car_head_t 一致（16 字节）");
+
 /* 2026-11-12：从机上报的最近一次「拦截事件」。
    用来自查/告诉大模型「是什么拦住了车」。从机进入危险状态时发一次，
    不是每帧都发，所以这里只保存最后一次。 */
@@ -122,8 +170,9 @@ public:
     void Stop();
     bool Running() const;
 
-    /* steer/throttle 超界自动限幅；ms=0 表示持续 */
-    bool Send(int steer, int throttle, uint16_t ms);
+    /* steer/throttle 超界自动限幅；ms=0 表示持续。
+       src：0 = 语音/系统（从机会配合摆头），1 = 网页遥控，2 = 同步动作的线性混控。 */
+    bool Send(int steer, int throttle, uint16_t ms, uint8_t src = 0);
 
     /* 2026-11-12：把距离保护阈值下发到从机（立即生效 + 从机存 NVS）。
        obstacle_mm ≤ 此距离判碰撞；fall_mm ≥ 此距离判跌落。
@@ -144,6 +193,24 @@ public:
     /* 2026-11-12 全局速度：网页滑块变化时下发，从机统一缩放遥控和探索的速度。
        返回 false = ESP-NOW 没起来。 */
     bool SendSpeed(int pct);
+
+    /* 2026-11-18 头部动作：action 1 = 点头 2 = 摇头 3 = 回中（0 = 无效）。
+       repeat 1~5（0 视作 1）；speed_pct 30~50，action=4 允许最高 80（0 沿用从机上次速度）。
+       返回 false = ESP-NOW 未就绪或提交发送失败；成功提交不等于从机已执行。 */
+    /* action 4 = 直接给绝对角度（网页摇杆用），此时 nod/shake 生效（0~180） */
+    bool SendHead(int action, int repeat, int speed_pct, int nod_deg = 0, int shake_deg = 0);
+
+    /* 2026-11-18：等上一包真正发完（最多 ms 毫秒），返回 false = 超时。
+       ⚠️ esp_now_send 是**异步**的：连着调两次时，后一个会把前一个还没
+       发出去的缓冲顶掉 —— 实测「车包+头包」同请求时从机一条头包都收不到。
+       所以在两次发送之间必须调这个函数。 */
+    bool WaitTxDone(int ms = 25);
+
+    /* 车 + 头一条包发完，供网页双摇杆和同步动作使用。
+       src=2 时从机跳过转向 expo，等量油门/转向只驱动一边轮子。
+       返回 false = ESP-NOW 没起来 / 发送失败。 */
+    bool SendCmdHead(int steer, int throttle, uint16_t ms, int nod_deg, int shake_deg,
+                     int speed_pct, uint8_t src = 1);
 
 private:
     EspNowLink() = default;

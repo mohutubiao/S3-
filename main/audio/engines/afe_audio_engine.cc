@@ -32,9 +32,38 @@ static constexpr bool kUseAfeForVoiceProcessing = false;
    取值经过一轮实测：0.55 时用户报「待机无故自己进对话」，日志对上
    `Wake word detected: 你好小智 (state: 3)`（state 3 = idle，排除播放
    回声），而静置 60s（环境只有 20~360 RMS）零误唤醒 —— 说明是有声音
-   时被误认，灵敏度越界了。现取 0.60：介于出厂 0.631 与过灵敏的 0.55。
-   ⚠️ 这是唯一旋钮：仍误唤醒 → 往上 0.63~0.66；又难叫 → 往下 0.58。 */
-static constexpr float kWakeNetThreshold = 0.60f;
+   时被误认，灵敏度越界了。现取 0.58：比出厂 0.631 更灵敏，但保留一定抗误唤醒余量。
+   ⚠️ 这是唯一旋钮：仍误唤醒 → 往上 0.63~0.66；又难叫 → 可继续往下调。 */
+static constexpr float kWakeNetThreshold = 0.58f;
+
+/* ── 2026-11-19 软件参考通道（软件 AEC）总开关 ──────────────────────────
+   背景：本板 codec 是 NoAudioCodecSimplex（单麦、无回采脚），AFE 的
+   aec_init 一直是 false，AFE 管线里连 AEC 这一级都不存在，喇叭声原音量
+   进上行。实测证据（_boot_e/_boot_f）：AI 说话时麦克风收到 783~1169，
+   用户正常说话也只有 800 上下，两者几乎一样大 → 任何音量门限都分不开，
+   表现为「要么被自己打断，要么喊死也打不断」。
+   做法：把「即将写进 I2S 的播放 PCM」降采样到 16k 当 R 通道，
+   input_format 从 "M" 改成 "MR"，让 esp-sr 的 AEC 真正跑起来。
+   ⚠️ 回滚：把下面改 false，就完全回到改动前（单麦、无 AEC）。 */
+static constexpr bool kEnableSoftwareAec = true;
+
+/* 播放参考的 FIFO 常驻长度（= 参考延迟）。
+   ⚠️ 2026-11-19 两轮实测定案，别按"声学延迟"直觉改小：
+   · 60ms（keep=960 样本）：AudioInputTask 一次就喂 960 样本，FIFO 除常驻外
+     一点余量都没有 → 播放期实测 77% 的帧拿不到参考（_fix1.txt：
+     12679 开始说话，19249 时累计断供已达 10 秒）→ AEC 等于没开。
+   · 120ms（keep=1920）：余量 960 正好覆盖一次 Feed，播放期不断供，
+     且 AEC 实测有效 —— 回声从 783~1169 压到「95% 的帧 <500、最高 751」
+     （_aec_live2.txt，播放 30 秒 501 帧）。
+   代价是参考比真实回声（DMA 60ms）晚 60ms，由 aec_filter_length=6
+   （约 192ms 自适应范围）吸收。实测这个误差完全可以接受。
+   ✅ 原则：keep 必须比「一次 Feed 的样本数」多出一截才不会抽干。
+   实测 AudioInputTask 每次只喂 160 样本（10ms），所以水位要求没原来想的那么高。
+   2026-11-19 第六轮：120 → 90ms（keep 1920 → 1440），把参考错位从 60ms
+   缩到 30ms，让 AEC 少花滤波器抽头去补偿延迟、多留力气压回声。
+   ⚠️ 60ms（keep=960）实测会被抽干到 77% 断供，别再往下试；
+      若 90ms 也出现断供日志，退回 120。 */
+static constexpr int kAecRefDelayMs = 90;
 
 AfeAudioEngine::AfeAudioEngine() {
     event_group_ = xEventGroupCreate();
@@ -161,13 +190,23 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms, srmode
         return true;
     }
 
-    int ref_num = codec_->input_reference() ? 1 : 0;
+    /* 2026-11-19 软件参考通道：硬件没有回采脚时，用播放 PCM 自己造一路 R。
+       ⚠️ mic_channels 必须只扣掉**硬件**参考通道，软件 R 是额外加的一路，
+       不能从 input_channels() 里扣（那会把 M 扣成 0，format 变成 "R"）。 */
+    const int hw_ref = codec_->input_reference() ? 1 : 0;
+    sw_aec_ = kEnableSoftwareAec && (hw_ref == 0) && kUseAfeForVoiceProcessing;
+    const int ref_num = hw_ref + (sw_aec_ ? 1 : 0);
+    const int mic_channels = codec_->input_channels() - hw_ref;
     std::string input_format;
-    for (int i = 0; i < codec_->input_channels() - ref_num; ++i) {
+    for (int i = 0; i < mic_channels; ++i) {
         input_format.push_back('M');
     }
     for (int i = 0; i < ref_num; ++i) {
         input_format.push_back('R');
+    }
+    if (sw_aec_) {
+        ESP_LOGI(TAG, "软件参考通道：input_format=%s，参考延迟 %dms", input_format.c_str(),
+                 kAecRefDelayMs);
     }
 
     char* vad_model_name = models_ == nullptr
@@ -180,9 +219,25 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms, srmode
         return false;
     }
 
-    afe_config->aec_init = codec_->input_reference();
+    /* ⚠️ 2026-11-21：把「语音打断」开关纳入 aec_init 的决策。
+       原来只写 (hw_ref != 0) || sw_aec_，而本板 sw_aec_ 恒为真 →
+       无论开关怎么设，开机都建 AEC 实例，吃掉约 55KB 内部 SRAM。
+       而运行时关打断只走 disable_aec()（只停运算，不还内存）→ 空闲只剩
+       6.7KB，esp-tls/esp-aes 申请不到连续 DMA 块 → WebSocket 每 5 秒断一次。
+       现在：开关关着就不建。代价：**重启生效**（AFE 实例只在 Initialize 建一次），
+       运行中打开打断要重启才能真的启用 AEC。 */
+    aec_built_ = device_aec_enabled_.load() && ((hw_ref != 0) || sw_aec_);
+    afe_config->aec_init = aec_built_;
     afe_config->aec_mode = AEC_MODE_VOIP_HIGH_PERF;
     afe_config->aec_nlp_level = AEC_NLP_LEVEL_VERYAGGR;
+    if (sw_aec_) {
+        /* 软件参考比硬件参考晚到（重采样 + FIFO 延迟），自适应滤波器需要
+           更多抽头才吃得下。4 → 8（每档 32ms，约 256ms 覆盖）：
+           2026-11-19 目标是让 AEC 把回声从 751 再压到 500 左右，
+           好把门限降下来让正常距离说话能打断。代价是 CPU/内存略增
+           （AEC 走 PSRAM，实测 free sram 还有 40KB，够）。 */
+        afe_config->aec_filter_length = 8;
+    }
     afe_config->ns_init = false;
     afe_config->vad_init = kUseAfeForVoiceProcessing;
     afe_config->vad_mode = VAD_MODE_0;
@@ -225,8 +280,21 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms, srmode
             ESP_LOGW(TAG, "当前 esp-sr 无 set_wakenet_threshold，唤醒阈值保持出厂值");
         }
     }
-    if (codec_->input_reference()) {
+    /* 初始一律关 AEC，等真正进入对话（kVoiceProcessingEnabled）再由
+       ApplyAfeControls 打开 —— 待机只跑唤醒词时开 AEC 会让远场唤醒变难。
+       ⚠️ 2026-11-21：aec_init=false 时 AFE 里没有 AEC 对象，不能再调 disable_aec。 */
+    if (aec_built_) {
         afe_iface_->disable_aec(afe_data_);
+        ESP_LOGI(TAG, "AEC 实例：已创建（语音打断开着）");
+    } else {
+        ESP_LOGI(TAG, "AEC 实例：未创建（语音打断关闭，省下约 55KB 内部 SRAM）");
+    }
+    if (sw_aec_) {
+        /* 预填一段静音，等价于"参考比麦克风晚 kAecRefDelayMs"。
+           之后 Push 进 FIFO 尾、Feed 从头取，延迟恒定。 */
+        ref_delay_samples_ = static_cast<size_t>(16000) * kAecRefDelayMs / 1000;
+        std::lock_guard<std::mutex> ref_lock(ref_mutex_);
+        ref_fifo_.assign(ref_delay_samples_, 0);
     }
     afe_iface_->print_pipeline(afe_data_);
 
@@ -297,8 +365,76 @@ void AfeAudioEngine::Feed(std::vector<int16_t>&& data) {
         }
     }
 
-    input_buffer_.insert(input_buffer_.end(), data.begin(), data.end());
-    size_t chunk_size = afe_iface_->get_feed_chunksize(afe_data_) * codec_->input_channels();
+    if (sw_aec_) {
+        /* 把单声道 mic 与播放参考交错成 [M,R,M,R...]（esp-sr 的 format 约定）。
+           参考从 FIFO 头部取 —— 头部已经被预填的 ref_delay_samples_ 顶住，
+           所以取到的正好是「此刻正从喇叭出来」的那段。 */
+        const size_t n = data.size();
+        std::vector<int16_t> interleaved(n * 2);
+        size_t take = 0;
+        {
+            std::lock_guard<std::mutex> ref_lock(ref_mutex_);
+            if (ref_priming_pending_.exchange(false)) {
+                ref_fifo_.assign(ref_delay_samples_, 0);
+                ref_underruns_ = 0;
+                ref_active_since_us_.store(esp_timer_get_time());
+                ref_never_pushed_warned_.store(false);
+                ESP_LOGI(TAG, "AEC 参考 FIFO 已重置（延迟 %dms）", kAecRefDelayMs);
+            }
+            /* ⚠️ 2026-11-19 关键修正：延迟靠「FIFO 尾部常驻 ref_delay_samples_
+               个样本」实现，不是靠一次性预填！
+               之前写成 take = min(n, fifo.size())：预填的 60ms 被第一次 Feed
+               吃干净，之后参考就变成"零延迟实时"，AEC 拿到超前的参考，
+               播放期间全是"参考断供"（实测 _boot_aec2.txt 播放段每 2s 一条）。
+               现在只允许消费 size - keep 的部分，尾部那 960 个样本永远留着，
+               等价于参考恒定晚 60ms。 */
+            const size_t keep = ref_delay_samples_;
+            const size_t available = ref_fifo_.size() > keep ? ref_fifo_.size() - keep : 0;
+            take = std::min(n, available);
+            for (size_t i = 0; i < n; ++i) {
+                interleaved[2 * i] = data[i];
+                /* 参考断供（播放侧还没产出）：填静音让这一帧退化成不消，
+                   绝不能拿旧数据硬凑，否则会把用户的声音一起消掉。 */
+                interleaved[2 * i + 1] = (i < take) ? ref_fifo_[i] : 0;
+            }
+            if (take > 0) {
+                ref_fifo_.erase(ref_fifo_.begin(), ref_fifo_.begin() + take);
+            }
+            /* 断供只在「AEC 真在处理 + 功放确实在放音」时才有意义：
+               · 待机跑唤醒词时 AEC 是关的，FIFO 空属正常；
+               · 会话挂在 listening 但没人说话/放音时，播放侧根本没有参考可推，
+                 FIFO 空同样正常（以前的日志在这里每 5 秒刷一条"断供 N 秒"，
+                 实测 _tail.txt 连刷 40 秒，把真故障完全淹没了）。
+               判据：最近 300ms 内还有参考入队 = 正在放音。 */
+            const int64_t now_us = esp_timer_get_time();
+            const bool ref_flowing = ref_ever_pushed_.load() &&
+                                     (now_us - last_ref_push_us_.load()) < 300 * 1000;
+            /* 真故障单独报警：AFE 激活 3 秒了，一次参考都没见过。
+               这说明 AudioService 那侧根本没调 PushPlaybackReference
+               （重采样器没建 / audio_engine_initialized_ 为 false）。 */
+            if (aec_running_.load() && !ref_ever_pushed_.load() &&
+                !ref_never_pushed_warned_.load()) {
+                const int64_t since = ref_active_since_us_.load();
+                if (since != 0 && now_us - since > 3 * 1000 * 1000) {
+                    ref_never_pushed_warned_.store(true);
+                    ESP_LOGW(TAG, "AEC 参考通道 3 秒内零推送：不是没在放音，就是 AudioService 那侧没接通");
+                }
+            }
+            if (take < n && aec_running_.load() && ref_flowing) {
+                ref_underruns_ += (uint32_t)(n - take);
+                /* 每 5 秒（80000 样本）最多一条，别把日志刷满 */
+                if ((ref_underruns_ / 80000) != ((ref_underruns_ - (n - take)) / 80000)) {
+                    ESP_LOGW(TAG, "AEC 参考断供累计 %u 样本（约 %u 秒）",
+                             (unsigned)ref_underruns_, (unsigned)(ref_underruns_ / 16000));
+                }
+            }
+        }
+        input_buffer_.insert(input_buffer_.end(), interleaved.begin(), interleaved.end());
+    } else {
+        input_buffer_.insert(input_buffer_.end(), data.begin(), data.end());
+    }
+    const size_t feed_channels = sw_aec_ ? 2 : codec_->input_channels();
+    size_t chunk_size = afe_iface_->get_feed_chunksize(afe_data_) * feed_channels;
     while (input_buffer_.size() >= chunk_size) {
         afe_iface_->feed(afe_data_, input_buffer_.data());
         input_buffer_.erase(input_buffer_.begin(), input_buffer_.begin() + chunk_size);
@@ -338,10 +474,56 @@ void AfeAudioEngine::EnableVoiceProcessing(bool enable) {
 
 void AfeAudioEngine::EnableDeviceAec(bool enable) {
     device_aec_enabled_.store(enable);
-    if (enable && (codec_ == nullptr || !codec_->input_reference())) {
+    if (enable && (codec_ == nullptr || (!codec_->input_reference() && !sw_aec_))) {
         ESP_LOGW(TAG, "Device AEC requires a playback reference channel");
     }
     UpdateAecState();
+}
+
+/* 2026-11-19 软件参考通道：AudioService 在把一帧写进 I2S 之前调用这里，
+   把这帧 PCM（已降到 16k）压进 FIFO。Feed 时从 FIFO 头部取，
+   头部被预填的 ref_delay_samples_ 顶住 → 参考天然晚 kAecRefDelayMs。
+   ⚠️ AFE 不活跃时必须丢弃：没人消费，播放却在继续，攒下来就是几秒前的
+   旧声音；等 AFE 再激活时那批陈旧参考会让 AEC 拿错位的信号去减。 */
+void AfeAudioEngine::PushPlaybackReference(const int16_t* pcm, size_t samples) {
+    /* 一次性体检：如果整段对话都看不到这行，说明 AudioService 那侧根本没调
+       到这里（那时候看 AudioService 打的 "AEC ref 路径" 那行）。 */
+    static bool s_first_call = false;
+    if (!s_first_call) {
+        s_first_call = true;
+        ESP_LOGI(TAG, "PushRef 首次调用：sw_aec=%d samples=%u afe_active=%d", (int)sw_aec_,
+                 (unsigned)samples,
+                 (int)((xEventGroupGetBits(event_group_) & kAfeActive) != 0));
+    }
+    if (!sw_aec_ || pcm == nullptr || samples == 0) {
+        return;
+    }
+    if ((xEventGroupGetBits(event_group_) & kAfeActive) == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> ref_lock(ref_mutex_);
+    /* 一次性打点：确认播放侧真的把参考送进来了。
+       若整段对话都不出现这行，问题就在 AudioService 那一端
+       （重采样器没建、audio_engine_initialized_ 还是 false）。 */
+    static bool s_pushed_once = false;
+    if (!s_pushed_once) {
+        s_pushed_once = true;
+        ESP_LOGI(TAG, "首个播放参考入队：%u 样本（FIFO %u）",
+                 (unsigned)samples, (unsigned)ref_fifo_.size());
+    }
+    /* Feed 靠这个时间戳区分「正在放音时参考却抽干」和「压根没放音」
+       —— 后者 FIFO 空是正常的，不该刷断供日志。 */
+    last_ref_push_us_.store(esp_timer_get_time());
+    ref_ever_pushed_.store(true);
+    ref_fifo_.insert(ref_fifo_.end(), pcm, pcm + samples);
+    /* 上限 1 秒：麦克风和喇叭是两条独立 I2S（16k/24k 各有主时钟），
+       长期必然有 ppm 级漂移。allowed 的积压就是 1s，超了就丢最旧的，
+       避免参考越拖越旧（那比断供更糟：AEC 会拿错位的信号去减）。 */
+    constexpr size_t kMaxRefSamples = 16000;
+    const size_t cap = kMaxRefSamples + ref_delay_samples_;
+    if (ref_fifo_.size() > cap) {
+        ref_fifo_.erase(ref_fifo_.begin(), ref_fifo_.begin() + (ref_fifo_.size() - cap));
+    }
 }
 
 bool AfeAudioEngine::HasWakeWord() const {
@@ -379,6 +561,11 @@ void AfeAudioEngine::UpdateActiveState() {
          (kUseAfeForVoiceProcessing && (bits & kVoiceProcessingEnabled)));
     if (afe_active) {
         xEventGroupSetBits(event_group_, kAfeActive);
+        if (sw_aec_) {
+            /* AFE 从停摆恢复：参考 FIFO 里可能积着几秒前的旧播放数据，
+               交给 Feed 重置（那里才持有 ref_mutex_）。 */
+            ref_priming_pending_.store(true);
+        }
     } else {
         xEventGroupClearBits(event_group_, kAfeActive);
         control_generation_.fetch_add(1);
@@ -401,7 +588,10 @@ void AfeAudioEngine::UpdateActiveState() {
 }
 
 void AfeAudioEngine::UpdateAecState() {
-    if (afe_data_ == nullptr || codec_ == nullptr || !codec_->input_reference()) {
+    if (afe_data_ == nullptr || codec_ == nullptr) {
+        return;
+    }
+    if (!codec_->input_reference() && !sw_aec_) {
         return;
     }
     afe_control_dirty_ = true;
@@ -416,7 +606,13 @@ void AfeAudioEngine::ApplyAfeControls() {
             afe_iface_->disable_wakenet(afe_data_);
         }
     }
-    if (codec_->input_reference()) {
+    if (sw_aec_ || codec_->input_reference()) {
+        /* 2026-11-21：AFE 里没建 AEC（语音打断关着）时，enable_aec/disable_aec
+           都不能调 —— AEC 对象不存在，调了轻则报错重则崩。 */
+        if (!aec_built_) {
+            aec_running_.store(false);
+            return;
+        }
         /* 2026-11-15 唤醒灵敏度②：AEC 只在「真正收音/对话中」开。
            原因：待机只跑唤醒词时没有播放，参考通道是静音，AEC 没有回声可消，
            却仍会对麦克风信号做抑制——本机实测远场要"说很慢"才醒，而同门限的
@@ -425,8 +621,10 @@ void AfeAudioEngine::ApplyAfeControls() {
            （kVoiceProcessingEnabled）仍然按用户设置开 AEC，回声抑制不受影响。 */
         const bool enable_aec =
             kUseAfeForVoiceProcessing && device_aec_enabled_.load() && (bits & kVoiceProcessingEnabled);
+        aec_running_.store(enable_aec);
         if (enable_aec) {
             afe_iface_->enable_aec(afe_data_);
+            ESP_LOGI(TAG, "AEC 已启用（参考通道运行中）");
         } else {
             afe_iface_->disable_aec(afe_data_);
         }

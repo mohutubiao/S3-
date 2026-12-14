@@ -44,6 +44,9 @@ public:
     void ShowClock(bool on);
     bool ClockShown() const { return clock_shown_; }
 
+    // 在 LVGL 线程或持锁时调用；显示 0~10 音量，1.5 秒后收起。
+    void ShowVolumeHint(int level);
+
 private:
     static void TimerCb(lv_timer_t* t);
     void Tick();
@@ -78,6 +81,10 @@ private:
     int net_div_ = 0;                 /* 5 秒节流计数 */
     bool clock_shown_ = false;
     int64_t last_clock_sec_ = -1;
+
+    lv_obj_t* vol_box_ = nullptr;
+    lv_obj_t* vol_label_ = nullptr;
+    uint32_t vol_until_ms_ = 0;
 
     /* 情绪 / 行驶 overlay */
     int emotion_idx_ = xfacetft::XF_NEUTRAL;

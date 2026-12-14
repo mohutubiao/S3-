@@ -1,9 +1,14 @@
 #include "dafeiyu_display.h"
 
+#include "car_action.h" /* 2026-11-11 车体装饰动作：唤醒点头/说话前冲/情绪 twitch（照 C3MINI） */
+#include "chat_log.h"   /* 2026-11-20 网页「打字聊天」：对话留一份给 /api/chat */
+#include "config.h"
 #include "dafeiyu_storage.h"
 #include "dafeiyu_web.h"
-#include "robo_face.h"   /* 2026-11-10 RoboEyes 造型的 LVGL 彩屏版（docs/roboeyes-emotion.md） */
-#include "car_action.h"  /* 2026-11-11 车体装饰动作：唤醒点头/说话前冲/情绪 twitch（照 C3MINI） */
+#include "robo_face.h"  /* 2026-11-10 RoboEyes 造型的 LVGL 彩屏版（docs/roboeyes-emotion.md） */
+#include "wx_lunar.h"   /* 农历换算（日期下方显示） */
+#include "wx_scene.h"   /* 2026-11-16 天气场景引擎（移植自 WorkBuddy 原型，240x240 RGB565 直绘） */
+#include "wx_weather.h" /* 和风天气 v1 数据层快照 */
 
 #include "assets/lang_config.h"
 #include "display/lvgl_display/emoji_collection.h"
@@ -14,28 +19,30 @@
 #include <esp_log.h>
 #include <esp_random.h>
 #include <esp_system.h>
-#include "board.h"   // UpdateStatusBar 里用 Board::GetInstance().GetBatteryLevel() 拿电量
-#include "board.h"   // Board::GetInstance().GetBatteryLevel()：状态栏取电量用
-#include "audio/audio_codec.h"   // 菜单里的音量项要读写 output_volume()
-#include "esp_attr.h"   // RTC_NOINIT_ATTR：崩溃标记要放 RTC 内存（掉电才丢）
-#include "freertos/task.h"   // uxTaskGetStackHighWaterMark()：测 LVGL 任务栈水位用
-#include "esp_heap_caps.h"   // heap_caps_malloc：呼吸球画布缓冲要放 PSRAM
-#include <math.h>            // sinf/cosf/sqrtf：呼吸球逐像素渲染用
-#include "esp_timer.h"       // esp_timer_get_time：呼吸球渲染耗时测量
-#include "orb_lvgl.h"        // xiaozhi-orb：整数呼吸球 + LVGL canvas 后端
-#include "orb_audio.h"       // orb_peek_audio_global：取音频任务算好的真实电平
-#include "spec_fft.h"        // 2026-11-06 音乐频谱：输出 PCM 环形缓冲 + FFT 16 柱
-#include "qrcodegen.h"       // 2026-11-05 控制页二维码：复用 esp_emote_gfx 的 qrcodegen
-#include "esp_heap_caps.h"   // canvas 缓冲从 PSRAM 分配
-#include "pet_themes.h"      // 大肥鱼待机主题引擎（_themes/，项目根目录下）
-#include "pet_emotes.h"      // 角色表情动画（_emotes/）
-#include "pet_idle_plan.h"   // 待机行为编排（定时随机挑动作）
-#include "settings.h"        // 主题记忆：NVS 存上次切换的主题 id
-#include "application.h"     // 菜单「语音打断」要读写 Application 的开关（NVS voice/interrupt）
-#include <esp_wifi.h>   // esp_wifi_sta_get_ap_info()：状态栏取 WiFi 信号强度用
 #include <esp_timer.h>
+#include <esp_wifi.h>  // esp_wifi_sta_get_ap_info()：状态栏取 WiFi 信号强度用
 #include <lvgl.h>
+#include <math.h>  // sinf/cosf/sqrtf：呼吸球逐像素渲染用
+#include <src/misc/cache/instance/lv_image_cache.h>
 #include <wifi_manager.h>
+#include "application.h"        // 菜单「语音打断」要读写 Application 的开关（NVS voice/interrupt）
+#include "audio/audio_codec.h"  // 菜单里的音量项要读写 output_volume()
+#include "board.h"          // UpdateStatusBar 里用 Board::GetInstance().GetBatteryLevel() 拿电量
+#include "board.h"          // Board::GetInstance().GetBatteryLevel()：状态栏取电量用
+#include "esp_attr.h"       // RTC_NOINIT_ATTR：崩溃标记要放 RTC 内存（掉电才丢）
+#include "esp_heap_caps.h"  // heap_caps_malloc：呼吸球画布缓冲要放 PSRAM
+#include "esp_heap_caps.h"  // canvas 缓冲从 PSRAM 分配
+#include "esp_timer.h"      // esp_timer_get_time：呼吸球渲染耗时测量
+#include "freertos/task.h"  // uxTaskGetStackHighWaterMark()：测 LVGL 任务栈水位用
+#include "orb_audio.h"      // orb_peek_audio_global：取音频任务算好的真实电平
+#include "orb_lvgl.h"       // xiaozhi-orb：整数呼吸球 + LVGL canvas 后端
+#include "pet_emotes.h"     // 角色表情动画（_emotes/）
+#include "pet_idle_plan.h"  // 待机行为编排（定时随机挑动作）
+#include "pet_themes.h"     // 大肥鱼待机主题引擎（_themes/，项目根目录下）
+#include "qrcodegen.h"      // 2026-11-05 控制页二维码：复用 esp_emote_gfx 的 qrcodegen
+#include "settings.h"       // 主题记忆：NVS 存上次切换的主题 id
+#include "spec_fft.h"       // 2026-11-06 音乐频谱：输出 PCM 环形缓冲 + FFT 16 柱
+#include "system_guard.h"   // 2026-11-17 心跳护栏：LVGL 任务卡死要能自动留证据 + 重启
 
 #include <algorithm>
 
@@ -61,6 +68,46 @@ LV_FONT_DECLARE(font_ui_14_1);
 // 之前只在 zhengchen_cam_board.cc 里声明过，这里要用必须再声明一次。
 LV_FONT_DECLARE(font_noto_sans_basic_20_4);
 LV_FONT_DECLARE(font_noto_sans_basic_16_4);   /* 2026-11-15 字幕模式顶栏状态文字用 16px */
+
+/* ── 字体有效性自检（2026-11-16，配合 lvgl_display.cc 的「退休字体池」）──────
+   背景：assets 分区带来 text_font 后，主题字体会在开机中途被换掉；LVGL 的
+   style 里存的是裸 lv_font_t*，一旦拿到失效指针，画字时
+   lv_font_get_glyph_dsc() 里的 font->get_glyph_dsc() 就会跳到垃圾地址 ——
+   实测 panic: InstructionFetchError / InstrFetchProhibited，
+   EXCVADDR=0x3c23ca60 反查 map 正好落在 .flash.rodata 的某个 C++ vtable 上，
+   就是「把数据当函数指针调用」的典型样子。栈上 backtrace 也指向
+   lv_draw_label_iterate_characters（label 画字路径）。
+   所以在「把字体交给 LVGL」之前先检查函数指针是否落在可执行区：
+   不合法就退回静态汉字字体，并把这颗坏字体打到串口 —— 画面保住了，凶手也留证据。 */
+static bool FontPointerIsCode(const void* p) {
+    const uintptr_t v = (uintptr_t)p;
+    return v >= 0x40000000 && v < 0x44000000; /* IRAM(0x40..) / IROM(.flash.text 0x42..) */
+}
+
+static const lv_font_t* SafeFont(const lv_font_t* f, const char* who) {
+    if (f == nullptr) {
+        return nullptr;
+    }
+    const lv_font_t* cur = f;
+    for (int hop = 0; hop < 4 && cur != nullptr; hop++) {
+        const bool ok =
+            FontPointerIsCode((const void*)cur->get_glyph_dsc) &&
+            FontPointerIsCode((const void*)cur->get_glyph_bitmap) &&
+            (cur->release_glyph == nullptr || FontPointerIsCode((const void*)cur->release_glyph));
+        if (!ok) {
+            /* 这里用字面量：本函数在 #define TAG 之前（见 SaveCurrentTheme 的同类注释） */
+            ESP_LOGE("DafeiyuDisplay",
+                     "字体失效[%s]: font=%p gdsc=%p gbitmap=%p release=%p dsc=%p lh=%d"
+                     " -> 退回静态字体",
+                     who, (const void*)cur, (const void*)cur->get_glyph_dsc,
+                     (const void*)cur->get_glyph_bitmap, (const void*)cur->release_glyph, cur->dsc,
+                     (int)cur->line_height);
+            return nullptr;
+        }
+        cur = cur->fallback; /* fallback 链也一起验：lv_font_get_glyph_dsc 会顺着走 */
+    }
+    return f;
+}
 
 /* ── 角色位置修正 + 主题轮播（调试用） ─────────────────────────────── */
 static constexpr lv_coord_t kPetLiftUp     = 48;   // 往上（越大越高）
@@ -156,25 +203,24 @@ struct FcStyle {
     uint32_t dateCol;         /* 日期 label 颜色 (0xRRGGBB) */
     bool showDate;
 };
+/* 2026-11-16 用户定稿：**时钟主题只保留天气场景**，原来 4 套翻页配色
+   （极光/暖橙/青翠/极简）已删除。样式表只剩 1 项，所以「时钟」进去就是
+   天气时钟，双击音量键也不再循环（只有一档）。
+   ⚠️ FlipPaintCard / FlipPaintColon / FlipDrawDigitRows 那套翻页绘制代码
+   仍留在下面：ClockTick 的非天气分支还引用它们，删掉会连锁改一大堆，
+   而它们永远不会被选中（kFcStyleWeather 恒等于 0）。 */
 static const FcStyle kFcStyles[] = {
-    /* 0 极光（原版） */
-    {{5, 7, 12}, {10, 16, 30},
-     {{85, 193, 255}, {104, 124, 255}, {154, 86, 246}, {222, 80, 169}},
-     {170, 200, 255}, 0xC8D2E0, true},
-    /* 1 暖橙（夜灯感：深棕底 + 炉火橙） */
-    {{18, 10, 6}, {34, 20, 11},
-     {{255, 168, 84}, {255, 122, 88}, {255, 96, 120}, {255, 156, 72}},
-     {255, 196, 128}, 0xE8C8A8, true},
-    /* 2 青翠（深绿底 + 荧光绿） */
-    {{4, 14, 10}, {9, 28, 19},
-     {{80, 255, 170}, {96, 232, 200}, {128, 255, 150}, {176, 255, 96}},
-     {150, 255, 200}, 0xA8D8C0, true},
-    /* 3 极简（纯黑白配色。2026-11-06 用户要求加回卡片：只换配色不动结构） */
-    {{0, 0, 0}, {22, 24, 28},
-     {{238, 240, 244}, {238, 240, 244}, {238, 240, 244}, {238, 240, 244}},
-     {210, 214, 220}, 0xB8C0C8, true},
+    /* 0 天气场景（整屏由 wx_scene 画，这里只提供 root 兜底色和文字色） */
+    {{10, 16, 28},
+     {16, 22, 36},
+     {{255, 255, 255}, {255, 255, 255}, {255, 255, 255}, {255, 255, 255}},
+     {255, 255, 255},
+     0xFFFFFF,
+     true},
 };
 static constexpr int kFcStyleN = (int)(sizeof(kFcStyles) / sizeof(kFcStyles[0]));
+/* 天气场景固定是第 0 档（也是唯一一档） */
+static constexpr int kFcStyleWeather = 0;
 static int s_fcStyleIdx = 0;   /* FlipPaintCard/Colon 是文件内 static 函数，直接用全局指针最省事 */
 
 static pet_theme_id_t LoadSavedTheme()
@@ -189,9 +235,25 @@ static pet_theme_id_t LoadSavedTheme()
     return (pet_theme_id_t)id;
 }
 
-static void SaveCurrentTheme(pet_theme_id_t id)
-{
+static pet_theme_id_t LoadSavedThemeMode() {
+    const int saved = (int)LoadSavedTheme();
+    if (saved != 100) {
+        return (pet_theme_id_t)saved;
+    }
+    Settings s(kThemeNs, false);
+    const int id = s.GetInt("last_theme", (int)PET_THEME_IDLE);
+    return (id >= 0 && (id < (int)PET_THEME_N || id == 101)) ? (pet_theme_id_t)id : PET_THEME_IDLE;
+}
+
+static void SaveCurrentTheme(pet_theme_id_t id) {
     Settings s(kThemeNs, true);
+    /* 旧存档没有 last_theme 时，从现有 id 接续主题模式的记忆。 */
+    const int previous = s.GetInt(kThemeKey, (int)PET_THEME_IDLE);
+    if ((int)id != 100) {
+        s.SetInt("last_theme", (int)id);
+    } else if (previous >= 0 && (previous < (int)PET_THEME_N || previous == 101)) {
+        s.SetInt("last_theme", previous);
+    }
     s.SetInt(kThemeKey, (int)id);
     /* 这里用字面量而不是 TAG：本函数在 #define TAG 之前，编译器看不到那个宏。
        pet_theme_name() 内部按 0..8 查表，扩展 id 直接传会越界，要分开打。 */
@@ -223,7 +285,18 @@ constexpr uint32_t kMenuTickIntervalMs = 30;
 /* 2026-11-15 开机模式列表自动进入的等待时间：8 秒 → 3 秒。
    这个列表每次开机都弹一次（选完写 boot_menu_skip），8 秒纯等待太浪费，
    3 秒足够看清当前选中项；想换模式随时按键，用户一动手就停表。 */
-constexpr uint32_t kModeSelectAutoMs = 3000;
+/* 2026-11-16 用户定案（1.54 方屏这版）：开机必须**手动选**，不许自动进。
+   原来 cam 板是 3 秒自动进上次的模式，用户明确说"选择的时候不要启动系统，
+   我得选择才启动"，所以这里设 0 = 不计时，等按键。 */
+constexpr uint32_t kModeSelectAutoMs = 0;
+/* 2026-11-17 用户反馈「开机后菜单选择按键延迟太长」：
+   原来这里 3 秒内**所有**按键请求全丢，按下音量± 毫无反应，手感像死机。
+   但保护窗口本来只为挡一件事：BOOT=GPIO0 挂着 USB 串口自动下载电路，
+   DTR/RTS 抖一下就会被当成"按了 BOOT"，从而把菜单误确认掉。
+   现在：上下移动完全不挡（立刻生效），只挡「确认」，窗口也从 3000 压到 800ms。
+   残余风险：串口工具在菜单刚出现的 0.8 秒内抖动仍可能伪造一次确认 ——
+   日志会打「系统选择：确认（列表已显示 Xms）」，一看就能定位。 */
+constexpr uint32_t kModeSelKeyGuardMs = 800;
 // 聆听时等这么久还没开始说话，就切到「思考」（问号）——避免一直举着沙漏
 constexpr uint32_t kListenThinkDelayMs = 2600;
 // LVGL 刷新周期（ms）。待机 30fps 够顺；说话时拉到 ~10fps。
@@ -241,6 +314,12 @@ constexpr lv_coord_t kPanelMargin = 6;
 // 20fps 是平衡值 —— 既省掉了三分之一带宽，又不至于看出跳帧。
 constexpr uint32_t kRefrIdleMs = 33;   // ~30fps
 constexpr uint32_t kRefrSpeakMs = 50;  // ~20fps（TTS 播放中）
+/* 2026-11-20 用户铁律：对话时「屏幕上看不到的绘制」一律停。
+   对话期间只剩两样东西会变：对话球（黑层模式）和字幕文字。
+   球由 OnTick 自己驱动、15fps 够用；文字本来就只变几帧。
+   所以对话态把 LVGL 刷新周期直接放到 200ms —— 没有脏区时一次都不画，
+   有字幕变化时最多 200ms 内出一帧。 */
+constexpr uint32_t kRefrTalkMs = 200;  // 对话中：5fps 上限，且只在有脏区时真画
 
 // 待机随机小动作间隔。
 // 两条设计约束（照抄 whale-girl 的「随机插曲」节奏并保证activity-independent）：
@@ -274,6 +353,9 @@ DafeiyuDisplay::DafeiyuDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel
     : SpiLcdDisplay(panel_io, panel, width, height, offset_x, offset_y, mirror_x, mirror_y,
                     swap_xy) {
     instance_ = this;
+    // This board tracks visible widgets and the LED's independent music consumer.
+    orb_audio_set_consumer_enabled(ORB_AUDIO_CONSUMER_LEGACY, 0);
+    spec_fft_set_consumer_enabled(0);
     // ⚠️ 2026-10-31：为追「语音唤醒就重启」加的诊断。
     // 我一度把它判成服务端远程调用了 esp_restart，还据此把那个 MCP 工具注销了
     // —— 但用户说照样重启，说明真凶另有其人，而且我那个处置属于误判。
@@ -337,12 +419,33 @@ DafeiyuDisplay::~DafeiyuDisplay() {
         gif_->Stop();
         gif_.reset();
     }
+    orb_audio_set_consumer_enabled(ORB_AUDIO_CONSUMER_VISUAL, 0);
+    spec_fft_set_consumer_enabled(0);
+    if (activation_root_ != nullptr) {
+        DisplayLockGuard lock(this);
+        lv_obj_delete(activation_root_);
+    }
 }
 
 void DafeiyuDisplay::SetupUI() {
     LcdDisplay::SetupUI();  // 先建好原生 UI（内部已加锁）
 
     DisplayLockGuard lock(this);
+    Settings mode_cfg("lcd_display", false);
+    const bool boot_car = mode_cfg.GetInt("car_mode", 0) != 0;
+    ui_mode_ = boot_car ? (int)kUiCar : mode_cfg.GetInt("ui_mode", (int)kUiTheme);
+    if (ui_mode_ < kUiTheme || ui_mode_ > kUiSubtitle) {
+        ui_mode_ = kUiTheme;
+    }
+    const pet_theme_id_t boot_theme = LoadSavedTheme();
+    if ((int)boot_theme >= 0 && boot_theme < PET_THEME_N) {
+        last_pet_theme_ = (int)boot_theme;
+    }
+    if (!boot_car && ((int)boot_theme == kThemeClockExt || (int)boot_theme == kThemeWallpaperExt)) {
+        ext_theme_ = (int)boot_theme;
+    }
+    ESP_LOGI(TAG, "界面模式: %s（ui_mode=%d）",
+             ui_mode_ == kUiCar ? "小车" : (ui_mode_ == kUiSubtitle ? "字幕" : "主题"), ui_mode_);
 
     // 全屏立绘：不需要原生表情/字幕/侧栏
     // sys_bar_ 整个隐掉：它自带的那行「时间 + 电量 + 网络」跟我们自己的时钟
@@ -532,14 +635,6 @@ void DafeiyuDisplay::SetupUI() {
     lv_label_set_text(sys_label_, "");
     lv_obj_add_flag(sys_label_, LV_OBJ_FLAG_HIDDEN);
 
-    // 激活验证码：大号数字，屏幕中央
-    sys_code_label_ = lv_label_create(screen);
-    lv_obj_set_style_text_font(sys_code_label_, &lv_font_montserrat_48, 0);
-    lv_obj_set_style_text_color(sys_code_label_, lv_color_hex(0xFFD166), 0);
-    lv_obj_align(sys_code_label_, LV_ALIGN_CENTER, 0, -30);
-    lv_label_set_text(sys_code_label_, "");
-    lv_obj_add_flag(sys_code_label_, LV_OBJ_FLAG_HIDDEN);
-
     /* ── 2026-11-05 音乐可视化三件套 ──
        频谱条：居中 16 根真 FFT 柱，只在放音乐时出现。
        歌词：只在放音乐时显示服务端唱词（2026-11-06 恢复，用户要歌词；
@@ -613,98 +708,16 @@ void DafeiyuDisplay::SetupUI() {
         lv_obj_move_foreground(notification_label_);
     }
 
-    // ── 大肥鱼待机主题接管屏幕 ─────────────────────────────────────────────
-    // 2026-11-01 用户决定：养成面板没意义、现有宠物引擎不满意，整体换成
-    // _themes/ 主题引擎 + _emotes/ 角色动画，时钟也改用主题自带的。
-    //
-    // ⚠️ 字体必须显式给：LV_FONT_DEFAULT 不含中文，不指定的话主题里的
-    // 日期和文案会渲染成一片空白（这个坑在别处已经踩过一次了）。
-    //   时钟 -> 48 号 montserrat（纯数字，够大）
-    //   文本 -> 20 号 noto_sans_basic（含汉字，本板 BUILTIN_TEXT_FONT）
-    pet_theme_set_fonts(&lv_font_montserrat_48, &font_noto_sans_basic_20_4);
-    /* 开机默认主题 = 上次切换后记在 NVS 里的那套；没存过就用默认待机主题。
-       这样双击音量键 / 菜单里切过的主题，断电重开还是同一套。 */
-    const pet_theme_id_t boot_theme = LoadSavedTheme();
-    /* 2026-11-06 存档是扩展主题（100 翻页时钟 / 101 自定义壁纸）时，
-       pet_theme_start() 只认 0..8，直接传会越界 —— 先用待机主题把引擎立起来，
-       theme_ready_ 置位后再写 theme_go_req_，由 tick 里的 ApplyThemeTo 正常分流。 */
-    const bool boot_is_ext = ((int)boot_theme == kThemeClockExt ||
-                              (int)boot_theme == kThemeWallpaperExt);
-    const pet_theme_id_t boot_eff = boot_is_ext ? PET_THEME_IDLE : boot_theme;
-    lv_obj_t* theme_pet = pet_theme_start(boot_eff, screen);
-    if (theme_pet != nullptr) {
-        pet_emotes_init(theme_pet);
-        /* 配套动作也要对上：存档是「哭/生气」这类主题时，
-           不能出现"雨天想哭"的背景却站着发呆的角色。 */
-        pet_emotes_set((pet_emote_t)pet_theme_action(boot_eff));
-        pet_idle_plan_init();
-        /* ⚠️ 轮播模式下必须停掉待机行为编排。
-           pet_idle_plan 每隔 5~12 秒会随机挑一个动作并 pet_emotes_set() 覆盖掉，
-           于是「主题切成了 A、动作却被设成 B」—— 这正是用户反馈的
-           「主题 动作 还是掺杂一些变动」。
-           轮播时改由主题自己决定配套动作，所以关掉随机编排。
-           想恢复自动行为：把 kThemeCycleMs 改成 0，这里就会保持开启。 */
-        /* ⚠️ 主题接管后按开关决定随机编排：
-           pet_idle_plan 每 5~12 秒会随机挑动作并 pet_emotes_set() 覆盖掉，
-           于是「切到哭过一会变默认/吃饭」—— 用户明确不要这个自动变化，
-           所以默认关掉（s_auto_emote_ = false）。
-           网页「动作变换」开关打开时这里会变成 enable(true)。 */
-        pet_idle_plan_enable(s_auto_emote_);
-
-        // 用户反馈「人物有点偏下」：主题自带的 pet_bottom 让角色几乎贴着底边。
-        // ⚠️ 改完 y 必须 rebase —— emotes 引擎是拿角色基准位置去算呼吸/跳跃偏移的，
-        // 不重设基准的话下一帧就被拉回原处，看起来像「改了没生效」。
-        // 两个方向都能调：kPetLiftUp 往上（越大越高），kPetShiftRight 往右（越大越右）。
-        // ⚠️ 改完必须 pet_emotes_rebase()，否则下一帧就被动画拉回原处。
-        // 框现在是源图尺寸 220 高，而绘制区域底部贴框底，
-        // 所以「角色底边」= y + 220。让它落在屏幕底部（240）就需要 y≈20。
-        // 而主题给的 y = 240 - 172 - 0 = 68，故需上移 48。
-        ApplyPetFix(theme_pet);
-        /* ⚠️ 开机动画期间必须把角色藏起来。
-           ApplyPetFix() 把角色搬到了 lv_layer_top()，而开机面板 boot_panel_
-           在 screen 里 —— top layer 永远盖在 screen 之上，于是动画还没演完
-           角色就先出现在屏幕上了（用户反馈的现象）。
-           开机结束后由 FinishBootScreen() 把它放出来。 */
-        lv_obj_add_flag(theme_pet, LV_OBJ_FLAG_HIDDEN);
-
-        /* ⚠️ 2026-11-01：把角色搬到 LVGL 的 top layer。
-           背景里已经做了三件事都没解决遮挡：
-             1) pet_theme_start 内部的 move_foreground(s_pet)
-             2) 我每帧额外调 move_foreground(theme_pet_)
-             3) 让旧的全屏立绘 pet_image_ 永久隐藏
-           每帧提最前都无效 —— 说明遮挡物不在「screen 的子对象兄弟顺序」这个维度上。
-           top layer 是独立于 screen 的最高层，screen 内任何对象都盖不到它上面去，
-           于是不用再管兄弟顺序。坐标是相对各层自己的，top layer 同样是 320x240，
-           所以上面设的 x/y 不用改。 */
-        /* 见 ApplyPetFix()：角色留在 screen，不再搬 top layer（会引发切主题崩溃） */
-        lv_obj_move_foreground(theme_pet);
-
-        theme_pet_ = theme_pet;
-        pet_emotes_rebase();
-
-        theme_ready_ = true;
-        if (boot_is_ext) {
-            /* 存档是扩展主题：请求 tick 分流（ApplyThemeTo 认 100/101）。
-               ⚠️ 2026-11-06 用户报「开机过程会闪大肥鱼」：肥鱼引擎先立起来
-               才能等 tick 分流，中间那几帧肥鱼画面就露出来了 —— 存档是
-               扩展主题时把肥鱼角色先藏住，回肥鱼时 ApplyThemeTo 会恢复。 */
-            lv_obj_add_flag(theme_pet_, LV_OBJ_FLAG_HIDDEN);
-            /* 开机只是恢复存档，persist 位给 0 —— 没必要把同一个 id 再写一遍 NVS */
+    /* 启动时只建立当前视图；扩展视图不再先创建一套隐藏的角色主题。 */
+    if (ui_mode_ == kUiTheme) {
+        if (InExtTheme()) {
             view_cmd_ = (int32_t)boot_theme;
-            ESP_LOGI(TAG, "待机主题已启用: %d (扩展主题，肥鱼已隐藏等 tick 分流)", (int)boot_theme);
         } else {
-            ESP_LOGI(TAG, "待机主题已启用: %d %s (来自存档)", (int)boot_theme,
-                     pet_theme_name(boot_theme));
+            ApplyThemeTo((int)boot_theme, false);
+            if (theme_pet_ != nullptr) {
+                lv_obj_add_flag(theme_pet_, LV_OBJ_FLAG_HIDDEN);
+            }
         }
-    } else {
-        ESP_LOGW(TAG, "待机主题创建失败，回退到旧界面");
-    }
-
-    /* 2026-11-06 修复「重启后壁纸要唤醒再退回才显示」：开机时 storage 还没
-       挂载（挂在 StartWebServer），壁纸主题开机直达时 HasWallpaper=false，
-       壁纸加载被跳过 —— 这里提前挂载并读一次（都幂等，重复调无害）。 */
-    if (MountStorage()) {
-        RefreshWallpaper();
     }
 
     // 旧界面元素让位：先隐藏而不是删代码 —— 主题是全新接入的，万一有问题
@@ -825,23 +838,14 @@ void DafeiyuDisplay::SetupUI() {
 
     lv_obj_move_foreground(wake_overlay_);
 
-    /* ── 2026-11-15 界面模式：主题 / 小车 / 字幕 ──
-       car_mode_ 是板级在 InitializeSt7789Display 里按 NVS 设好的（它还决定了分辨率），
-       这里补读 ui_mode_。老 NVS 只有 car_mode 时按它推导，保证升级后不会突然变界面。 */
-    {
-        Settings mode_cfg("lcd_display", false);
-        if (car_mode_) {
-            ui_mode_ = kUiCar;
-        } else {
-            ui_mode_ = mode_cfg.GetInt("ui_mode", (int)kUiTheme);
-            if (ui_mode_ < kUiTheme || ui_mode_ > kUiSubtitle) {
-                ui_mode_ = kUiTheme;
-            }
-        }
-        ESP_LOGI(TAG, "界面模式: %s（ui_mode=%d）",
-                 ui_mode_ == kUiCar ? "小车" : (ui_mode_ == kUiSubtitle ? "字幕" : "主题"), ui_mode_);
+    if (ui_mode_ == kUiSubtitle) {
+        BuildSubtitleUI();
     }
-    BuildSubtitleUI();
+    /* 2026-11-17 用户定案的开机顺序：**先出菜单 → 选 → 播开机动画 → 进系统**。
+       所以面板就在这儿（~650ms）建并显示，压在 screen 里的 boot_panel_ 之上，
+       用户第一眼看到的就是选择菜单，而不是先看 1.4 秒动画再被菜单打断。
+       之前"650ms 建了看不见"的真因是没 move_foreground（已在 BuildModeSelectUI
+       末尾补上，且 tick 每帧守最前），不是时机问题。 */
     BuildModeSelectUI();
     ApplyUiModeChrome();
 
@@ -879,8 +883,46 @@ void DafeiyuDisplay::TickCallback(lv_timer_t* timer) {
 /* 2026-11-15 用户要求删掉「音量」「亮度」两项：音量直接按音量键、
    亮度在控制页调，菜单里重复一遍只多两次按键。
    ⚠️ 数组顺序必须与 MenuItem 枚举严格一致。 */
+/* 2026-11-19 末尾加「退出」（按 1.54tft-dafeiyu 同款）：长按 BOOT 也能关菜单，
+   但屏上没有任何提示，用户要求给一个看得见的出口。
+   ⚠️ 字库 font_ui_14_1 是显式列字形的，本次已重新生成补入 退(U+9000)/出(U+51FA)，
+   否则屏上是两个方块。 */
 static const char* kMenuNames[DafeiyuDisplay::kMenuCount] = {
-    "主题", "时钟", "壁纸", "WEB", "配网", "小车", "方向", "语音打断", "重启"};
+    "主题", "天气", "壁纸", "WEB", "配网", "小车", "方向", "语音打断", "重启", "退出", "退出小车"};
+
+/* 2026-11-17（按 1.54tft-dafeiyu 精简）：模式切换只走开机选择菜单，
+   长按 BOOT 的菜单里不再出现「主题 / 时钟 / 小车」—— 同一件事两个入口，
+   一边改 NVS 一边没改，状态会互相打架，用户还以为是按键失灵。
+   壁纸通过双击音量键参与主题循环，不再占用菜单项。
+   本表顺序 = 屏上从上到下的顺序；不列出的枚举项一律不建行、不参与光标循环。
+   ⚠️ 以后新增菜单项必须同时进本表，否则建了对象却永远不显示。 */
+static constexpr int kMenuVisible[] = {
+    DafeiyuDisplay::kMenuQr,
+    DafeiyuDisplay::kMenuWifi,
+    DafeiyuDisplay::kMenuInterrupt,
+    DafeiyuDisplay::kMenuOrient,
+    DafeiyuDisplay::kMenuReboot,
+    DafeiyuDisplay::kMenuExit, /* 2026-11-19 看得见的「退出」（长按也能关，但没提示） */
+};
+static constexpr int kMenuVisibleCount = (int)(sizeof(kMenuVisible) / sizeof(kMenuVisible[0]));
+
+/* 小车表情会盖住壁纸/WEB/方向，只显示可操作的系统项。
+   「退出小车」复用网页/语音的 tick 请求通道，「退出」只收起菜单。 */
+static constexpr int kMenuVisibleCar[] = {
+    DafeiyuDisplay::kMenuInterrupt, DafeiyuDisplay::kMenuWifi, DafeiyuDisplay::kMenuReboot,
+    DafeiyuDisplay::kMenuCarExit,   DafeiyuDisplay::kMenuExit,
+};
+
+/* 取当前该显示的菜单表；count 由出参带回。建/刷新/移动/确认 四处
+   必须都走这里，否则下标和行数会对不上。 */
+static const int* MenuRows(bool car_mode, int* count) {
+    if (car_mode) {
+        *count = (int)(sizeof(kMenuVisibleCar) / sizeof(kMenuVisibleCar[0]));
+        return kMenuVisibleCar;
+    }
+    *count = kMenuVisibleCount;
+    return kMenuVisible;
+}
 
 void DafeiyuDisplay::BuildMenu() {
     if (menu_root_ != nullptr) {
@@ -905,10 +947,14 @@ void DafeiyuDisplay::BuildMenu() {
     /* 2026-11-14：加到 10 项（多「方向」），行距不能再写死 21。
        按屏幕高度算：横屏 240 高要压到 17，竖屏 320 高可以给到 24，
        否则最后一项会顶到底部操作提示。 */
-    int row_h = (LV_VER_RES - 64) / kMenuCount;
+    /* 行数用当前显示表（普通 6 项 / 小车 3 项），不能再按 kMenuCount 算，
+       否则删项后行距被摊得太开、底部留一大片空白。 */
+    int vis_n = 0;
+    MenuRows(car_mode_, &vis_n);
+    int row_h = (LV_VER_RES - 64) / vis_n;
     if (row_h > 24) row_h = 24;
     if (row_h < 17) row_h = 17;
-    for (int i = 0; i < kMenuCount; i++) {
+    for (int i = 0; i < vis_n; i++) {
         menu_row_[i] = lv_label_create(menu_root_);
         lv_obj_set_style_text_font(menu_row_[i], &font_ui_14_1, 0);
         lv_obj_align(menu_row_[i], LV_ALIGN_TOP_LEFT, 30, 30 + i * row_h);
@@ -930,26 +976,30 @@ void DafeiyuDisplay::UpdateMenuUI() {
     }
     char buf[48];
 
-    for (int i = 0; i < kMenuCount; i++) {
+    /* menu_sel_ 现在是「显示表下标」，不是 MenuItem 枚举值 */
+    int vis_n = 0;
+    const int* vis = MenuRows(car_mode_, &vis_n);
+    for (int i = 0; i < vis_n; i++) {
         if (menu_row_[i] == nullptr) {
             continue;
         }
+        const int item = vis[i];
         const bool sel = (i == menu_sel_);
         const char* mark = sel ? "> " : "  ";
-        if (i == kMenuOrient) {
+        if (item == kMenuOrient) {
             /* 把当前方向直接写在菜单项上，不用点进去才知道现在是横还是竖 */
             Settings s("lcd_display", false);
             const bool land = s.GetInt("lcd_mode", 1) != 0;
             const bool car = s.GetInt("car_mode", 0) != 0;
             snprintf(buf, sizeof(buf), "%s方向 %s", mark,
                      car ? "竖屏(小车)" : (land ? "横屏" : "竖屏"));
-        } else if (i == kMenuInterrupt) {
+        } else if (item == kMenuInterrupt) {
             /* 2026-11-15 语音打断开关：AI 说话时喊唤醒词能否打断它。
                状态直接读 Application（NVS voice/interrupt，默认开）。 */
             snprintf(buf, sizeof(buf), "%s语音打断 %s", mark,
                      Application::GetInstance().IsVoiceInterruptEnabled() ? "开" : "关");
         } else {
-            snprintf(buf, sizeof(buf), "%s%s", mark, kMenuNames[i]);
+            snprintf(buf, sizeof(buf), "%s%s", mark, kMenuNames[item]);
         }
         lv_label_set_text(menu_row_[i], buf);
         lv_obj_set_style_text_color(menu_row_[i],
@@ -972,8 +1022,10 @@ void DafeiyuDisplay::MenuMove(int dir) {
     if (!menu_open_) {
         return;
     }
-    /* 光标移动，首尾循环 */
-    menu_sel_ = (menu_sel_ + dir + kMenuCount) % kMenuCount;
+    /* 光标移动，首尾循环（只在当前显示表范围内转，隐藏项不参与） */
+    int vis_n = 0;
+    MenuRows(car_mode_, &vis_n);
+    menu_sel_ = (menu_sel_ + dir + vis_n) % vis_n;
     UpdateMenuUI();
 }
 
@@ -981,23 +1033,32 @@ void DafeiyuDisplay::MenuConfirm() {
     if (!menu_open_) {
         return;
     }
+    /* ⚠️ 2026-11-17：menu_sel_ 现在是**显示表下标**，不是 MenuItem 枚举值，
+       下面所有判断都必须先经当前显示表（小车 3 项 / 普通 6 项）换取真实项。 */
+    int vis_n = 0;
+    const int* vis = MenuRows(car_mode_, &vis_n);
+    if (menu_sel_ < 0 || menu_sel_ >= vis_n) {
+        menu_sel_ = 0;      /* 兜底：表换了但下标没跟上时别越界 */
+    }
+    const int item = vis[menu_sel_];
     /* 2026-11-10 小车模式下主题/时钟/壁纸/二维码全被眼睛盖住，
-       选了也看不见 —— 直接忽略并收起菜单，省得用户以为按了没反应。 */
-    if (car_mode_ && (menu_sel_ == kMenuTheme || menu_sel_ == kMenuClock ||
-                      menu_sel_ == kMenuWallpaper || menu_sel_ == kMenuQr ||
-                      menu_sel_ == kMenuOrient)) {
+       选了也看不见 —— 直接忽略并收起菜单，省得用户以为按了没反应。
+       （2026-11-17 起这些项在小车菜单里已不显示，这里留作双保险。） */
+    if (car_mode_ && (item == kMenuTheme || item == kMenuClock ||
+                      item == kMenuWallpaper || item == kMenuQr ||
+                      item == kMenuOrient)) {
         MenuClose();
         return;
     }
     /* 2026-11-15 字幕模式：主题/时钟/壁纸/方向 在字幕下没有落点（屏上只有文字），
        选了也看不见 —— 直接忽略并收菜单。WEB/配网/小车/语音打断/重启照常可用。 */
     if (ui_mode_ == kUiSubtitle &&
-        (menu_sel_ == kMenuTheme || menu_sel_ == kMenuClock ||
-         menu_sel_ == kMenuWallpaper || menu_sel_ == kMenuOrient)) {
+        (item == kMenuTheme || item == kMenuClock ||
+         item == kMenuWallpaper || item == kMenuOrient)) {
         MenuClose();
         return;
     }
-    switch (menu_sel_) {
+    switch (item) {
         case kMenuTheme:
             /* 2026-11-06 用户定稿：菜单「主题」永远指大肥鱼系列 ——
                在肥鱼下 = 循环下一套；在时钟/壁纸下 = 直接回肥鱼待机。
@@ -1045,9 +1106,18 @@ void DafeiyuDisplay::MenuConfirm() {
         case kMenuCar:
         case kMenuOrient:   /* 2026-11-14 横竖屏：板级写 NVS + 重启（同小车流程） */
         case kMenuReboot:
-            if (menu_action_ && menu_action_(menu_sel_)) {
+            if (menu_action_ && menu_action_(item)) {
                 MenuClose();
             }
+            break;
+        case kMenuCarExit:
+            WebExitCarMode();
+            MenuClose();
+            break;
+        case kMenuExit:
+            /* 2026-11-19 用户要求：给一个屏上看得见的出口，不必记「长按才能关」 */
+            ESP_LOGI(TAG, "菜单：选择「退出」，收起菜单");
+            MenuClose();
             break;
         default:
             MenuClose();
@@ -1106,20 +1176,51 @@ void DafeiyuDisplay::ApplyMenuRequest() {
    字幕模式：整屏只有状态文字 + 上半 AI 回复 + 下半我说的话，
    电量/WiFi 继续用主题模式那条 sys_bar_（它建在 screen 上，不会被字幕容器盖住）。 */
 
-void DafeiyuDisplay::BuildModeSelectUI() {
-    /* 刚从选择界面重启回来的那次跳过 —— 否则用户选完、重启、又看到同一个列表 */
+void DafeiyuDisplay::BuildModeSelectUI(bool from_boot) {
+    /* 2026-11-17 用户定案的流程：菜单（选）→ 重启 → 开机动画 → 进目标系统。
+       `boot_menu_skip` 只跳过"刚在菜单里选完、为此重启"的那一次，
+       避免用户选完又看到同一个菜单、被迫再选一遍（用户原话：
+       "按 boot 选择出一段开机动画，又回到系统选择，再选一次才进"）。
+       运行期打开（小车长按 BOOT）不能跳 —— 传 from_boot=false 且顺手清掉残留。 */
     Settings cfg("lcd_display", true);
     if (cfg.GetInt("boot_menu_skip", 0) != 0) {
         cfg.SetInt("boot_menu_skip", 0);
         cfg.Commit();
-        ESP_LOGI(TAG, "开机模式选择：本次跳过（刚选过）");
-        return;
+        /* ⚠️ 只有「软件重启」才可能是刚在菜单里选完的那次重启 —— 那种才跳过菜单，
+           直接播开机动画进目标系统。上电(POWERON)/按 RST/看门狗 一律弹菜单：
+           否则旧固件（或上电中断）残留的 skip=1 会让用户「升级后第一次开机看不到菜单」。 */
+        if (from_boot && esp_reset_reason() == ESP_RST_SW) {
+            ESP_LOGI(TAG, "开机模式选择：本次跳过（菜单里选完的软重启 → 直接播动画进系统）");
+            return;
+        }
+        ESP_LOGI(TAG, "开机模式选择：清掉残留 skip（复位原因=%d，不是选完的软重启）",
+                 (int)esp_reset_reason());
     }
 
+    /* 默认选中上次的模式；若当前停在天气时钟（主题记忆=扩展 100），
+       选中项要落在第 4 行，否则用户会以为记错了。 */
     mode_sel_sel_ = ui_mode_;
+    if (ui_mode_ == kUiTheme && LoadSavedTheme() == kThemeClockExt) {
+        mode_sel_sel_ = kModeSelWeather;
+    }
     mode_sel_active_ = true;
-    mode_sel_deadline_ms_ = lv_tick_get() + kModeSelectAutoMs;
+    mode_sel_born_ms_ = lv_tick_get();
+    mode_sel_deadline_ms_ = (kModeSelectAutoMs != 0) ? (lv_tick_get() + kModeSelectAutoMs) : 0;
+    mode_sel_guard_keys_ = from_boot; /* 开机选择保留存档，并挡串口 DTR 抖动 */
+    /* 2026-11-17：按键请求由 OnTick 消费，常规 120ms 周期太迟（翻一格像卡住）。
+       列表期间提到 30ms —— 运行期打开的那条路径（ShowModeSelectNow）同样要提。 */
+    if (tick_timer_ != nullptr) {
+        lv_timer_set_period(tick_timer_, kMenuTickIntervalMs);
+    }
 
+    /* ══ 2026-11-17 视觉重做（用户要求「朋克一点、有设计感」）═════════
+       设计语言：近黑底 + 青(#2FE0FF) / 品红(#FF2E88) 双霓虹；
+       HUD 直角括号 + 标题错位实心色块（印刷错版 / 硬阴影感）；
+       列表做成卡片：左霓虹条 + 序号 01~04 + 中文名 + 右侧英文代号。
+       ⚠️ 中文必须用 mf（主题字库，含「天/幕/气」），英文序号一律
+       montserrat_14（纯拉丁，已在固件里，不额外占体积）。
+       所有对象只建一次，UpdateModeSelectUI 只改颜色 —— 翻页不重建。
+       ⚠️ 本函数可能由运行期路径（from_boot=false）复用已有对象，别重复创建。 */
     mode_root_ = lv_obj_create(lv_layer_top());
     lv_obj_remove_style_all(mode_root_);
     lv_obj_set_size(mode_root_, LV_HOR_RES, LV_VER_RES);
@@ -1129,63 +1230,235 @@ void DafeiyuDisplay::BuildModeSelectUI() {
     lv_obj_remove_flag(mode_root_, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(mode_root_, LV_OBJ_FLAG_SCROLLABLE);
 
-    mode_title_ = lv_label_create(mode_root_);
-    lv_obj_set_style_text_font(mode_title_, &font_noto_sans_basic_20_4, 0);
-    lv_obj_set_style_text_color(mode_title_, lv_color_hex(0x2FE0FF), 0);
-    lv_label_set_text(mode_title_, "选择模式");
-    lv_obj_align(mode_title_, LV_ALIGN_TOP_MID, 0, LV_VER_RES >= 300 ? 36 : 20);
+    /* 布局常量：240x240 为基准，320 高那档自动放大一档 */
+    const bool compact = (LV_VER_RES < 300);
+    const int card_w = LV_HOR_RES - 40;
+    const int card_h = compact ? 32 : 38;
+    const int card_gap = compact ? 6 : 8;
+    const int list_y = compact ? 62 : 80;
+    const int title_y = compact ? 12 : 20; /* 2026-11-17：删掉顶部小字后标题上移 */
 
-    static const char* kNames[3] = {"主题模式", "小车模式", "字幕模式"};
-    for (int i = 0; i < 3; i++) {
-        mode_row_[i] = lv_label_create(mode_root_);
-        lv_obj_set_style_text_font(mode_row_[i], &font_noto_sans_basic_20_4, 0);
-        lv_obj_set_style_text_color(mode_row_[i], lv_color_hex(0x8E9AB0), 0);
+    /* 2px 细条工厂：HUD 括号、霓虹分隔线全用它，省得每次重复八行样式 */
+    auto addBar = [&](int x, int y, int w, int h, uint32_t c) {
+        lv_obj_t* b = lv_obj_create(mode_root_);
+        lv_obj_remove_style_all(b);
+        lv_obj_set_pos(b, x, y);
+        lv_obj_set_size(b, w, h);
+        lv_obj_set_style_bg_color(b, lv_color_hex(c), 0);
+        lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(b, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+        return b;
+    };
+    /* HUD 直角括号：左上青、右下品红，四根细条就够味儿 */
+    addBar(8, 8, 16, 2, 0x2FE0FF);
+    addBar(8, 8, 2, 16, 0x2FE0FF);
+    addBar(LV_HOR_RES - 24, LV_VER_RES - 10, 16, 2, 0xFF2E88);
+    addBar(LV_HOR_RES - 10, LV_VER_RES - 24, 2, 16, 0xFF2E88);
+
+    /* 2026-11-17 用户要求删掉左上角 "SYS//BOOT" 小字（没意义，纯占位）。 */
+
+    /* ⚠️ basic_20_4 只有 890 字，**没有「天」** —— 「天气时钟」的"天"会渲染成方块。
+       这里改用主题的全量常用字库（6845 字），取不到再回退。
+       ⚠️ 但本函数在 ~650ms 就被调用，那时 assets 还没挂上（~1.4s 才 Apply），
+       主题字体还是 basic —— 所以这里取到的仍然是缺字的那套，方块照旧。
+       真正的补救在 RefreshModeSelectFont()：等 assets 到位、字体指针变了一键重设。 */
+    const lv_font_t* mf = &font_noto_sans_basic_20_4;
+    {
+        auto th = static_cast<LvglTheme*>(GetTheme());
+        if (th != nullptr) {
+            auto tf = th->text_font();
+            const lv_font_t* f = (tf != nullptr) ? SafeFont(tf->font(), "模式菜单") : nullptr;
+            if (f != nullptr) {
+                mf = f;
+            }
+        }
+    }
+    mode_sel_font_ = mf;
+
+    /* 2026-11-17 用户要求去掉标题后面那块品红方块 —— 只留纯文字。
+       颜色仍给白色（配青/品红细节点缀），字距略拉开一点当标题用。 */
+    mode_title_ = lv_label_create(mode_root_);
+    lv_obj_set_style_text_font(mode_title_, mf, 0);
+    lv_obj_set_style_text_color(mode_title_, lv_color_hex(0xF2F5FF), 0);
+    lv_obj_set_style_text_letter_space(mode_title_, 3, 0);
+    lv_label_set_text(mode_title_, "选择模式");
+    lv_obj_align(mode_title_, LV_ALIGN_TOP_MID, 0, title_y);
+
+    /* 标题下的暗青细分隔线：把"标题区"和"列表区"切开 */
+    addBar(16, compact ? 54 : 68, LV_HOR_RES - 32, 1, 0x1B4050);
+
+    static const char* kNames[kModeSelCount] = {"主题模式", "小车模式", "字幕模式", "天气时钟"};
+    /* 英文代号：纯装饰，一眼分辨项、也给画面加"系统感" */
+    static const char* kCodes[kModeSelCount] = {"THEME", "CAR", "SUB", "WEATHER"};
+    for (int i = 0; i < kModeSelCount; i++) {
+        const int y = list_y + i * (card_h + card_gap);
+
+        mode_card_[i] = lv_obj_create(mode_root_);
+        lv_obj_remove_style_all(mode_card_[i]);
+        lv_obj_set_pos(mode_card_[i], 20, y);
+        lv_obj_set_size(mode_card_[i], card_w, card_h);
+        lv_obj_set_style_bg_color(mode_card_[i], lv_color_hex(0x0A0F18), 0);
+        lv_obj_set_style_bg_opa(mode_card_[i], LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(mode_card_[i], 2, 0);
+        lv_obj_set_style_border_width(mode_card_[i], 1, 0);
+        lv_obj_set_style_border_color(mode_card_[i], lv_color_hex(0x1B2430), 0);
+        lv_obj_set_style_border_opa(mode_card_[i], LV_OPA_COVER, 0);
+        lv_obj_remove_flag(mode_card_[i], LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(mode_card_[i], LV_OBJ_FLAG_SCROLLABLE);
+
+        /* 左霓虹条：选中变亮青，是"当前项"最主要的视觉锚点 */
+        mode_accent_[i] = lv_obj_create(mode_card_[i]);
+        lv_obj_remove_style_all(mode_accent_[i]);
+        lv_obj_set_pos(mode_accent_[i], 0, 4);
+        lv_obj_set_size(mode_accent_[i], 3, card_h - 8);
+        lv_obj_set_style_bg_color(mode_accent_[i], lv_color_hex(0x203040), 0);
+        lv_obj_set_style_bg_opa(mode_accent_[i], LV_OPA_COVER, 0);
+        lv_obj_remove_flag(mode_accent_[i], LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(mode_accent_[i], LV_OBJ_FLAG_SCROLLABLE);
+
+        /* 序号 01~04（等宽数字好看，montserrat 自带） */
+        char nb[8];
+        snprintf(nb, sizeof(nb), "%02d", i + 1);
+        mode_idx_[i] = lv_label_create(mode_card_[i]);
+        lv_obj_set_style_text_font(mode_idx_[i], &lv_font_montserrat_14, 0);
+        lv_obj_set_style_text_color(mode_idx_[i], lv_color_hex(0x33415A), 0);
+        lv_label_set_text(mode_idx_[i], nb);
+        lv_obj_align(mode_idx_[i], LV_ALIGN_LEFT_MID, 10, 0);
+
+        /* 中文名：要用主题字库，RefreshModeSelectFont 会统一换 */
+        mode_row_[i] = lv_label_create(mode_card_[i]);
+        lv_obj_set_style_text_font(mode_row_[i], mf, 0);
+        lv_obj_set_style_text_color(mode_row_[i], lv_color_hex(0x66748C), 0);
         lv_label_set_text(mode_row_[i], kNames[i]);
-        lv_obj_align(mode_row_[i], LV_ALIGN_CENTER, 0, (i - 1) * (LV_VER_RES >= 300 ? 44 : 36));
+        lv_obj_align(mode_row_[i], LV_ALIGN_LEFT_MID, 34, 0);
+
+        /* 右侧英文代号：选中变品红，和标题的品红呼应 */
+        mode_en_[i] = lv_label_create(mode_card_[i]);
+        lv_obj_set_style_text_font(mode_en_[i], &lv_font_montserrat_14, 0);
+        lv_obj_set_style_text_color(mode_en_[i], lv_color_hex(0x2C3A4E), 0);
+        lv_obj_set_style_text_letter_space(mode_en_[i], 1, 0);
+        lv_label_set_text(mode_en_[i], kCodes[i]);
+        lv_obj_align(mode_en_[i], LV_ALIGN_RIGHT_MID, -10, 0);
     }
 
-    /* 底部提示：字全在 font_ui_14_1 里（音量/选择/确认这几个字早就有了） */
+    /* 底部：一条暗分隔线 + 操作提示（字全在 font_ui_14_1 里，别再改成带 ± 的写法，
+       那个字形不在自定义字库里会渲染成方块） */
+    addBar(16, LV_VER_RES - 28, LV_HOR_RES - 32, 1, 0x1B2430);
+
     mode_tip_ = lv_label_create(mode_root_);
     lv_obj_set_style_text_font(mode_tip_, &font_ui_14_1, 0);
-    lv_obj_set_style_text_color(mode_tip_, lv_color_hex(0x66748C), 0);
+    lv_obj_set_style_text_color(mode_tip_, lv_color_hex(0x4A5A72), 0);
     lv_label_set_text(mode_tip_, "音量+/-选择  BOOT确认");
-    lv_obj_align(mode_tip_, LV_ALIGN_BOTTOM_MID, 0, -16);
+    lv_obj_align(mode_tip_, LV_ALIGN_BOTTOM_MID, 0, -10);
 
     /* 倒计时进度条：走完就自动进默认模式，不按键不会被打扰 */
     mode_bar_ = lv_bar_create(mode_root_);
     lv_obj_set_size(mode_bar_, LV_HOR_RES - 48, 3);
-    lv_obj_align(mode_bar_, LV_ALIGN_BOTTOM_MID, 0, -6);
+    lv_obj_align(mode_bar_, LV_ALIGN_BOTTOM_MID, 0, -4);
     lv_bar_set_range(mode_bar_, 0, 100);
     lv_bar_set_value(mode_bar_, 100, LV_ANIM_OFF);
     lv_obj_set_style_bg_color(mode_bar_, lv_color_hex(0x1A2130), 0);
     lv_obj_set_style_bg_color(mode_bar_, lv_color_hex(0x2FE0FF), LV_PART_INDICATOR);
 
+    if (mode_bar_ != nullptr && kModeSelectAutoMs == 0) {
+        lv_obj_add_flag(mode_bar_, LV_OBJ_FLAG_HIDDEN); /* 不计时就不显示倒计时条 */
+    }
+    /* ⚠️⚠️ 2026-11-17 这就是「面板建了却看不见」的真正原因：
+       lv_layer_top() 上还有 top_state_label_、notification_label_ 等对象，
+       LVGL 同层按创建/提层次序堆叠，而本函数**从来没有**把面板提到最前。
+       而长按 BOOT 的菜单之所以正常，是因为 ApplyMenuRequest 每次打开都做了
+       lv_obj_move_foreground(menu_root_)（见菜单那段注释）。
+       少这一行 → 面板 active=1、子对象齐全、日志正常，但被压在别人下面。 */
+    lv_obj_move_foreground(mode_root_);
     UpdateModeSelectUI();
-    ESP_LOGI(TAG, "开机模式选择：当前 %s，%u 秒后自动进入",
-             mode_sel_sel_ == kUiCar ? "小车" : (mode_sel_sel_ == kUiSubtitle ? "字幕" : "主题"),
-             (unsigned)(kModeSelectAutoMs / 1000));
+    if (kModeSelectAutoMs != 0) {
+        ESP_LOGI(
+            TAG, "开机模式选择：当前 %s，%u 秒后自动进入",
+            mode_sel_sel_ == kUiCar ? "小车" : (mode_sel_sel_ == kUiSubtitle ? "字幕" : "主题"),
+            (unsigned)(kModeSelectAutoMs / 1000));
+    } else {
+        ESP_LOGI(
+            TAG, "开机模式选择：当前 %s，等待按键确认（BOOT 确认 / 音量±切换）",
+            mode_sel_sel_ == kUiCar ? "小车" : (mode_sel_sel_ == kUiSubtitle ? "字幕" : "主题"));
+    }
+
+    /* 2026-11-17 顺序定案：菜单先出，动画等确认后重启时才播。
+       所以这里**不再**隐藏面板（之前那段"等 boot_finished_ 再显示"已删）——
+       面板建出来就压在 screen 的 boot_panel_ 之上，用户第一眼看到的就是菜单。 */
 }
 
 void DafeiyuDisplay::UpdateModeSelectUI() {
     if (mode_root_ == nullptr) {
         return;
     }
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < kModeSelCount; i++) {
         if (mode_row_[i] == nullptr) {
             continue;
         }
         const bool sel = (i == mode_sel_sel_);
-        lv_obj_set_style_text_color(mode_row_[i],
-                                    lv_color_hex(sel ? 0x2FE0FF : 0x66748C), 0);
-        /* 选中项加个「> 」不好看，改成四角留白 + 亮色；这里只调颜色够清楚了 */
+        /* 2026-11-17 朋克配色：选中 = 亮青描边 + 稍亮底 + 左霓虹条 + 品红英文代号；
+           未选 = 暗灰蓝，全部压下去，只让当前项跳出来。 */
+        if (mode_card_[i] != nullptr) {
+            lv_obj_set_style_border_color(mode_card_[i], lv_color_hex(sel ? 0x2FE0FF : 0x1B2430),
+                                          0);
+            lv_obj_set_style_bg_color(mode_card_[i], lv_color_hex(sel ? 0x0E1A24 : 0x0A0F18), 0);
+        }
+        if (mode_accent_[i] != nullptr) {
+            lv_obj_set_style_bg_color(mode_accent_[i], lv_color_hex(sel ? 0x2FE0FF : 0x203040), 0);
+        }
+        if (mode_idx_[i] != nullptr) {
+            lv_obj_set_style_text_color(mode_idx_[i], lv_color_hex(sel ? 0x2FE0FF : 0x33415A), 0);
+        }
+        if (mode_en_[i] != nullptr) {
+            lv_obj_set_style_text_color(mode_en_[i], lv_color_hex(sel ? 0xFF2E88 : 0x2C3A4E), 0);
+        }
+        lv_obj_set_style_text_color(mode_row_[i], lv_color_hex(sel ? 0xF2F5FF : 0x66748C), 0);
     }
+}
+
+/* 2026-11-16：运行期打开系统选择列表（小车模式下长按 BOOT）。
+   与开机那次共用同一套对象：首次调用才建，之后只显示。
+   不设自动进入倒计时；born_ms 重置，于是列表刚出现的那 3 秒内按键一律忽略
+   （BOOT=GPIO0 挂在串口自动下载电路上，DTR/RTS 抖动会被当成按键）。 */
+void DafeiyuDisplay::ShowModeSelectNow() {
+    mode_show_req_ = false;
+    if (mode_sel_active_) {
+        return;
+    }
+    if (mode_root_ == nullptr) {
+        BuildModeSelectUI(false); /* 运行期打开：不许被 boot_menu_skip 跳过 */
+    }
+    if (mode_root_ == nullptr) {
+        return;
+    }
+    mode_sel_sel_ = ui_mode_;
+    if (ui_mode_ == kUiTheme && LoadSavedTheme() == kThemeClockExt) {
+        mode_sel_sel_ = kModeSelWeather;
+    }
+    mode_sel_active_ = true;
+    mode_sel_born_ms_ = lv_tick_get();
+    mode_sel_deadline_ms_ = 0;
+    /* 运行期打开：不是开机，串口抖动不存在，3 秒按键保护窗口必须关掉 ——
+       否则列表刚出来这段时间按音量键完全没反应（用户报的「略有延时」）。 */
+    mode_sel_guard_keys_ = false;
+    /* 2026-11-17 这条路径以前漏了提速：tick 还是常规 120ms，
+       加上单击的 180ms 双击窗口，翻一格要 300ms。 */
+    if (tick_timer_ != nullptr) {
+        lv_timer_set_period(tick_timer_, kMenuTickIntervalMs);
+    }
+    mode_req_ = 0;  // 丢掉触发打开的那一下按键，别立刻被确认
+    lv_obj_remove_flag(mode_root_, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(mode_root_);
+    UpdateModeSelectUI();
+    ESP_LOGW(TAG, "系统选择：运行期打开（当前模式=%d，默认选中=%d）", ui_mode_, mode_sel_sel_);
 }
 
 void DafeiyuDisplay::ModeSelectMove(int dir) {
     if (!mode_sel_active_) {
         return;
     }
-    mode_sel_sel_ = (mode_sel_sel_ + dir + 3) % 3;
+    mode_sel_sel_ = (mode_sel_sel_ + dir + kModeSelCount) % kModeSelCount;
     /* 用户一旦动手就停表，别在挑的时候被自动进模式打断 */
     mode_sel_deadline_ms_ = 0;
     if (mode_bar_ != nullptr) {
@@ -1210,7 +1483,18 @@ void DafeiyuDisplay::ModeSelectFinish(bool confirmed) {
     Settings s("lcd_display", true);
     const int cur = s.GetInt("ui_mode", car_mode_ ? (int)kUiCar : (int)kUiTheme);
     const int cur_lcd = s.GetInt("lcd_mode", 1);
-    const int target = confirmed ? mode_sel_sel_ : cur;
+    const int sel = confirmed ? mode_sel_sel_ : cur;
+    /* 第 4 行「天气时钟」不是独立 ui_mode：落成 主题模式 + 主题记忆=扩展100，
+       启动后 ext_theme_ == kThemeClockExt，直接进天气场景。 */
+    const bool want_weather = (sel == kModeSelWeather);
+    const int target = want_weather ? (int)kUiTheme : sel;
+    /* 天气有独立入口；明确选主题时恢复角色/壁纸的独立记忆。 */
+    const int saved_theme = (int)LoadSavedTheme();
+    const int32_t pending_view = __atomic_load_n(&view_cmd_, __ATOMIC_SEQ_CST);
+    const bool in_clock = WebCurrentView() == kThemeClockExt || saved_theme == kThemeClockExt ||
+                          (pending_view >= 0 && (pending_view & 0xFFFF) == kThemeClockExt) ||
+                          theme_go_req_ == kThemeClockExt;
+    const bool want_theme_from_clock = confirmed && sel == kUiTheme && in_clock;
     int new_lcd = cur_lcd;
     if (target == kUiCar) {
         if (cur != kUiCar) {
@@ -1223,21 +1507,72 @@ void DafeiyuDisplay::ModeSelectFinish(bool confirmed) {
     }
 
     /* 模式变了（含进出小车）一律重启：分辨率/整套 LVGL 对象都要重建，
-       运行期热切会留下各种残影 —— 这个工程里所有模式切换都是重启。 */
-    const bool need_restart = (target != cur) || (target == kUiCar) || (cur == kUiCar);
+       运行期热切会留下各种残影 —— 这个工程里所有模式切换都是重启。
+       ⚠️ 2026-11-16：但「选中的就是现在这套」绝不能重启。
+       以前 want_weather 无条件算"要重启"：本来就是天气时钟（主题记忆=100）
+       再选一次也会重启，配合上面那类误触发的 BOOT 事件，就变成
+       「开机菜单没等选呢就自己重启了」。 */
+    /* ⚠️ 2026-11-16 必改：不再写 boot_menu_skip 之后，重启后列表会再弹一次，
+       必须保证「选中的就是当前这套」→ 不重启，否则进小车时：
+       选小车 → 重启 → 列表又弹（默认选中就是小车）→ 再按确认 → 又重启 → 死循环。
+       所以 already_there 直接比 ui_mode + lcd_mode，不再排除小车。 */
+    const bool already_there =
+        want_weather ? (cur == kUiTheme && LoadSavedTheme() == kThemeClockExt)
+                     : (!want_theme_from_clock && target == cur && new_lcd == cur_lcd);
+    const bool need_restart =
+        !already_there && (want_weather || target != cur || new_lcd != cur_lcd);
 
     s.SetInt("ui_mode", target);
     s.SetInt("car_mode", target == kUiCar ? 1 : 0);
     s.SetInt("lcd_mode", new_lcd);
+    /* 2026-11-17 用户定案的顺序：菜单（选）→ 重启 → 开机动画 → 进目标系统。
+       所以"要重启"的这次一定要写 boot_menu_skip=1，让重启后**跳过菜单**直接播动画；
+       否则就会出现用户抱怨的「选完出一段动画，又回到菜单，再选一次才进」。
+       选当前这套（already_there，不重启）不用写。 */
     if (need_restart) {
-        s.SetInt("boot_menu_skip", 1);   // 重启后别再弹一次列表
+        s.SetInt("boot_menu_skip", 1);
     }
     s.Commit();
 
+    /* 选「天气时钟」时把开机默认视图记成扩展 100（天气场景），样式固定第 0 档。
+       already_there 时不动：否则会把用户调好的时钟样式强行重置回第 0 档。 */
+    if (want_weather && !already_there) {
+        SaveCurrentTheme((pet_theme_id_t)kThemeClockExt);
+        Settings t(kThemeNs, true);
+        t.SetInt("clk_style", 0);
+        t.Commit();
+    }
+    /* 主题模式只恢复角色或壁纸；取消旧天气请求，避免 tick 再盖回时钟。 */
+    if (want_theme_from_clock) {
+        const int back = (int)LoadSavedThemeMode();
+        /* OnTick 会先处理 view_cmd_ 再处理 theme_go_req_。 */
+        __atomic_exchange_n(&view_cmd_, (int32_t)-1, __ATOMIC_SEQ_CST);
+        theme_switch_req_ = 0;
+        clock_close_req_ = false;
+        SaveCurrentTheme((pet_theme_id_t)back);
+        theme_go_req_ = back;
+        ESP_LOGW(TAG, "模式选择：从天气恢复主题 %d（原存档=%d）", back, saved_theme);
+    }
+
+    if (want_weather && !need_restart) {
+        /* 默认已经是天气时也可能正在预览壁纸，或有开机/网页旧请求。
+           确认天气就覆盖这些请求，不能只比较保存的主题 id。 */
+        __atomic_exchange_n(&view_cmd_, (int32_t)-1, __ATOMIC_SEQ_CST);
+        theme_switch_req_ = 0;
+        clock_close_req_ = false;
+        if (WebCurrentView() != kThemeClockExt || fclock_canvas_ == nullptr) {
+            theme_go_req_ = kThemeClockExt;
+        } else {
+            theme_go_req_ = -1;
+        }
+    }
+
+    const char* tgt_name =
+        want_weather ? "天气时钟"
+                     : (target == kUiCar ? "小车" : (target == kUiSubtitle ? "字幕" : "主题"));
     ESP_LOGW(TAG, "开机模式选择：%s → %s（lcd_mode=%d，%s）",
-             cur == kUiCar ? "小车" : (cur == kUiSubtitle ? "字幕" : "主题"),
-             target == kUiCar ? "小车" : (target == kUiSubtitle ? "字幕" : "主题"),
-             new_lcd, need_restart ? "重启生效" : "无需重启");
+             cur == kUiCar ? "小车" : (cur == kUiSubtitle ? "字幕" : "主题"), tgt_name, new_lcd,
+             need_restart ? "重启生效" : "无需重启");
 
     if (need_restart) {
         vTaskDelay(pdMS_TO_TICKS(150));
@@ -1250,11 +1585,238 @@ void DafeiyuDisplay::ModeSelectFinish(bool confirmed) {
     Application::GetInstance().PlaySuccessSoundIfIdle();
 }
 
+/* assets 分区晚于 UI 挂载（~1.4s），模式菜单却是 ~650ms 就建好并显示出来的。
+   字体换好以后把菜单上的字重设一遍，否则「选择模式 / 天气时钟」一直停在
+   basic 字库（890 字、无「天」）—— 用户看到的就是一行方块。 */
+void DafeiyuDisplay::RefreshModeSelectFont() {
+    if (!mode_sel_active_ || mode_root_ == nullptr) {
+        return;
+    }
+    auto th = static_cast<LvglTheme*>(GetTheme());
+    if (th == nullptr) {
+        return;
+    }
+    auto tf = th->text_font();
+    const lv_font_t* f = (tf != nullptr) ? SafeFont(tf->font(), "模式菜单") : nullptr;
+    if (f == nullptr || f == mode_sel_font_) {
+        return;
+    }
+    mode_sel_font_ = f;
+    if (mode_title_ != nullptr) {
+        lv_obj_set_style_text_font(mode_title_, f, 0);
+    }
+    for (int i = 0; i < kModeSelCount; i++) {
+        if (mode_row_[i] != nullptr) {
+            lv_obj_set_style_text_font(mode_row_[i], f, 0);
+        }
+    }
+    ESP_LOGI(TAG, "开机模式选择：assets 就绪，菜单字库换成 %p", (const void*)f);
+}
+
+/* ══════════════ 2026-11-17 配网独立界面 ══════════════
+   用户要求：配网时屏上要直接看到「WiFi 名」和「IP」，不要只靠一条 20 秒就
+   自己消失的通知（现在的行为就是 Alert → ShowSystemMessage，20 秒后收掉）。
+   数据源：WifiManager::GetApSsid() / GetApWebUrl()（AP 是开放热点，无密码）。
+   ⚠️ 中文只用确定在字库里的词：「配网模式」四个字在菜单项「配网」+ 模式列表
+   「主题模式」里都用过；其余标签一律英文（montserrat_14），避免方块字。
+   ⚠️ 面板挂 lv_layer_top()：screen 上有壁纸/主题/角色，压不住它们。 */
+void DafeiyuDisplay::BuildWifiConfigScreen() {
+    cfg_root_ = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(cfg_root_);
+    lv_obj_set_size(cfg_root_, LV_HOR_RES, LV_VER_RES);
+    lv_obj_set_pos(cfg_root_, 0, 0);
+    lv_obj_set_style_bg_color(cfg_root_, lv_color_hex(0x05070C), 0);
+    lv_obj_set_style_bg_opa(cfg_root_, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(cfg_root_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(cfg_root_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(cfg_root_, LV_OBJ_FLAG_HIDDEN);
+
+    auto addBar = [&](int x, int y, int w, int h, uint32_t c) {
+        lv_obj_t* b = lv_obj_create(cfg_root_);
+        lv_obj_remove_style_all(b);
+        lv_obj_set_pos(b, x, y);
+        lv_obj_set_size(b, w, h);
+        lv_obj_set_style_bg_color(b, lv_color_hex(c), 0);
+        lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(b, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(b, LV_OBJ_FLAG_SCROLLABLE);
+        return b;
+    };
+    /* HUD 括号和开机选择同一套语言，切换时不割裂 */
+    addBar(8, 8, 16, 2, 0xFF2E88);
+    addBar(8, 8, 2, 16, 0xFF2E88);
+    addBar(LV_HOR_RES - 24, LV_VER_RES - 10, 16, 2, 0x2FE0FF);
+    addBar(LV_HOR_RES - 10, LV_VER_RES - 24, 2, 16, 0x2FE0FF);
+
+    /* 标题：优先用当前主题字库（含汉字），取不到退回 basic */
+    const lv_font_t* mf = mode_sel_font_;
+    if (mf == nullptr) {
+        auto th = static_cast<LvglTheme*>(GetTheme());
+        if (th != nullptr) {
+            auto tf = th->text_font();
+            mf = (tf != nullptr) ? SafeFont(tf->font(), "配网界面") : nullptr;
+        }
+    }
+    if (mf == nullptr) {
+        mf = &font_noto_sans_basic_20_4;
+    }
+    cfg_title_ = lv_label_create(cfg_root_);
+    lv_obj_set_style_text_font(cfg_title_, mf, 0);
+    lv_obj_set_style_text_color(cfg_title_, lv_color_hex(0xFF2E88), 0);
+    lv_obj_set_style_text_letter_space(cfg_title_, 2, 0);
+    lv_label_set_text(cfg_title_, Lang::Strings::WIFI_CONFIG_MODE); /* 配网模式 */
+    lv_obj_align(cfg_title_, LV_ALIGN_TOP_MID, 0, 8);
+
+    addBar(20, 42, LV_HOR_RES - 40, 1, 0x1B4050);
+
+    /* SSID 区 */
+    lv_obj_t* l1 = lv_label_create(cfg_root_);
+    lv_obj_set_style_text_font(l1, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(l1, lv_color_hex(0x2FE0FF), 0);
+    lv_obj_set_style_text_letter_space(l1, 2, 0);
+    lv_label_set_text(l1, "HOTSPOT");
+    lv_obj_set_pos(l1, 20, 50);
+
+    cfg_ssid_ = lv_label_create(cfg_root_);
+    lv_obj_set_style_text_font(cfg_ssid_, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_color(cfg_ssid_, lv_color_hex(0xF2F5FF), 0);
+    lv_label_set_text(cfg_ssid_, "...");
+    lv_obj_set_pos(cfg_ssid_, 20, 68);
+
+    /* IP 区 */
+    lv_obj_t* l2 = lv_label_create(cfg_root_);
+    lv_obj_set_style_text_font(l2, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(l2, lv_color_hex(0x2FE0FF), 0);
+    lv_obj_set_style_text_letter_space(l2, 2, 0);
+    lv_label_set_text(l2, "BROWSER");
+    lv_obj_set_pos(l2, 20, 112);
+
+    cfg_url_ = lv_label_create(cfg_root_);
+    lv_obj_set_style_text_font(cfg_url_, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_color(cfg_url_, lv_color_hex(0x2FE0FF), 0);
+    lv_label_set_text(cfg_url_, "192.168.4.1");
+    lv_obj_set_pos(cfg_url_, 20, 130);
+
+    addBar(20, 172, LV_HOR_RES - 40, 1, 0x1B2430);
+
+    /* 底部两行提示：AP 是开放热点，没有密码，"验证码"这类东西在配网阶段并不存在 */
+    lv_obj_t* tip1 = lv_label_create(cfg_root_);
+    lv_obj_set_style_text_font(tip1, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(tip1, lv_color_hex(0x8E9AB0), 0);
+    lv_label_set_text(tip1, "OPEN / NO PASSWORD");
+    lv_obj_set_pos(tip1, 20, 180);
+
+    lv_obj_t* tip2 = lv_label_create(cfg_root_);
+    lv_obj_set_style_text_font(tip2, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(tip2, lv_color_hex(0x4A5A72), 0);
+    lv_label_set_text(tip2, "CONNECT WIFI  >  OPEN BROWSER");
+    lv_obj_set_pos(tip2, 20, 200);
+
+    ESP_LOGI(TAG, "配网界面：已建立");
+}
+
+void DafeiyuDisplay::HideWifiConfigScreen() {
+    cfg_visible_ = false;
+    if (cfg_root_ != nullptr) {
+        lv_obj_add_flag(cfg_root_, LV_OBJ_FLAG_HIDDEN);
+    }
+    ESP_LOGI(TAG, "配网界面：收起（已退出配网）");
+}
+
+void DafeiyuDisplay::UpdateWifiConfigScreen() {
+    /* 模式选择列表正在等用户挑：别抢屏（两个全屏面板会同层互抢顶层） */
+    if (mode_sel_active_) {
+        if (cfg_visible_) {
+            HideWifiConfigScreen();
+        }
+        return;
+    }
+    const uint32_t now = lv_tick_get();
+    if (now - cfg_last_ms_ < 1000) {
+        return; /* 1 秒一次就够，SSID 不会秒变 */
+    }
+    cfg_last_ms_ = now;
+
+    auto& wifi = WifiManager::GetInstance();
+    /* ⚠️ 2026-11-17 用户报「配网界面只显示 1 秒就没了」：真因是这里原来还要求
+       设备状态 == kDeviceStateWifiConfiguring。可配网期间**按一下 BOOT 就会切到
+       kDeviceStateAudioTesting（试听）**（见 Application::HandleToggleChatEvent），
+       状态一变面板立刻被收掉 —— 而 AP 明明还开着。
+       → 唯一判据改成 AP 是否真的开着（IsConfigMode），与设备状态解耦。
+       配网成功 / 手动退出时 WifiManager 会 StopConfigAp，那时才收起。 */
+    const bool want = wifi.IsConfigMode();
+    if (!want) {
+        if (cfg_visible_) {
+            HideWifiConfigScreen();
+        }
+        return;
+    }
+    if (cfg_root_ == nullptr) {
+        BuildWifiConfigScreen();
+        if (cfg_root_ == nullptr) {
+            return;
+        }
+    }
+
+    const std::string ssid = wifi.GetApSsid();
+    const std::string url = wifi.GetApWebUrl();
+    if (cfg_ssid_ != nullptr) {
+        lv_label_set_text(cfg_ssid_, ssid.empty() ? "..." : ssid.c_str());
+    }
+    if (cfg_url_ != nullptr) {
+        lv_label_set_text(cfg_url_, url.empty() ? "192.168.4.1" : url.c_str());
+    }
+    /* 标题字库可能在 assets 挂上之前就建好了，字体指针变了就补一次 */
+    if (cfg_title_ != nullptr) {
+        auto th = static_cast<LvglTheme*>(GetTheme());
+        if (th != nullptr) {
+            auto tf = th->text_font();
+            const lv_font_t* f = (tf != nullptr) ? SafeFont(tf->font(), "配网界面") : nullptr;
+            if (f != nullptr && lv_obj_get_style_text_font(cfg_title_, LV_PART_MAIN) != f) {
+                lv_obj_set_style_text_font(cfg_title_, f, 0);
+            }
+        }
+    }
+
+    if (!cfg_visible_) {
+        cfg_visible_ = true;
+        lv_obj_remove_flag(cfg_root_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(cfg_root_);
+        ESP_LOGW(TAG, "配网界面：显示（热点=%s，地址=%s）", ssid.c_str(), url.c_str());
+    }
+}
+
 void DafeiyuDisplay::ApplyModeSelectRequest() {
+    /* 面板可见期间始终守在最前：通知胶囊/状态文字/表情层都可能 move_foreground
+       抢到 top layer 最上面（面板和它们同层）。每帧只比一次，必要时才搬。 */
+    if (mode_sel_active_ && mode_root_ != nullptr &&
+        !lv_obj_has_flag(mode_root_, LV_OBJ_FLAG_HIDDEN)) {
+        lv_obj_t* parent = lv_obj_get_parent(mode_root_);
+        if (parent != nullptr) {
+            lv_obj_t* last = lv_obj_get_child(parent, -1);
+            if (last != nullptr && last != mode_root_) {
+                lv_obj_move_foreground(mode_root_);
+            }
+        }
+    }
+    if (mode_show_req_) {
+        ShowModeSelectNow();
+        return;
+    }
     if (!mode_sel_active_) {
         return;
     }
-    const int req = mode_req_;
+    RefreshModeSelectFont();
+    int req = mode_req_;
+    /* 开机保护窗口：见 kModeSelKeyGuardMs 的注释（串口 DTR/RTS 会拉低 GPIO0）。
+       2026-11-17 改：只挡「确认」、窗口 800ms；上下移动一律立刻生效（用户嫌延迟长）。 */
+    if (mode_sel_guard_keys_ && req == kModeConfirm &&
+        (lv_tick_get() - mode_sel_born_ms_) < kModeSelKeyGuardMs) {
+        ESP_LOGW(TAG, "开机模式选择：忽略启动期按键 req=%d（菜单才 %ums，可能是串口抖动）", req,
+                 (unsigned)(lv_tick_get() - mode_sel_born_ms_));
+        req = 0;
+        mode_req_ = 0;
+    }
     if (req != 0) {
         mode_req_ = 0;
         if (req == kModeUp) {
@@ -1262,6 +1824,9 @@ void DafeiyuDisplay::ApplyModeSelectRequest() {
         } else if (req == kModeDown) {
             ModeSelectMove(+1);
         } else if (req == kModeConfirm) {
+            /* 留一条可举证的日志：确认发生在列表出现后多久，下次再"自己进"能直接看 */
+            ESP_LOGW(TAG, "系统选择：确认（列表已显示 %ums，选中=%d）",
+                     (unsigned)(lv_tick_get() - mode_sel_born_ms_), mode_sel_sel_);
             ModeSelectFinish(true);
         }
     }
@@ -1274,9 +1839,11 @@ void DafeiyuDisplay::ApplyModeSelectRequest() {
             ModeSelectFinish(false);     // 超时 = 进上次的模式
             return;
         }
-        if (mode_bar_ != nullptr) {
-            const uint32_t left = mode_sel_deadline_ms_ - now;
-            lv_bar_set_value(mode_bar_, (int)(left * 100 / kModeSelectAutoMs), LV_ANIM_OFF);
+        if constexpr (kModeSelectAutoMs != 0) {
+            if (mode_bar_ != nullptr) {
+                const uint32_t left = mode_sel_deadline_ms_ - now;
+                lv_bar_set_value(mode_bar_, (int)(left * 100 / kModeSelectAutoMs), LV_ANIM_OFF);
+            }
         }
     }
 }
@@ -1289,17 +1856,39 @@ void DafeiyuDisplay::SetUiMode(int mode) {
     if (mode == kUiCar || car_mode_) {
         return;
     }
+    DisplayLockGuard lock(this);
     if (mode == ui_mode_) {
         ApplyUiModeChrome();
         return;
     }
-    DisplayLockGuard lock(this);
     ui_mode_ = mode;
     ESP_LOGI(TAG, "界面模式切到: %s", mode == kUiSubtitle ? "字幕" : "主题");
+    if (mode == kUiSubtitle) {
+        CloseClockMode();
+        CloseWallpaperTheme();
+        ReleasePetTheme();
+        StopGifLocked();
+        BuildSubtitleUI();
+    } else {
+        if (sub_root_ != nullptr) {
+            lv_obj_delete(sub_root_);
+            sub_root_ = nullptr;
+        }
+        if (sub_bar_ != nullptr) {
+            lv_obj_delete(sub_bar_);
+            sub_bar_ = nullptr;
+        }
+        sub_ai_label_ = sub_user_label_ = sub_sep_ = sub_state_label_ = nullptr;
+        sub_idle_ = sub_idle_clock_ = sub_idle_date_ = sub_idle_tip_ = nullptr;
+        sub_ai_font_ = sub_user_font_ = nullptr;
+        sub_clock_ms_ = sub_status_ms_ = 0;
+        ApplyThemeTo(InExtTheme() ? ext_theme_ : last_pet_theme_, false);
+    }
     ApplyUiModeChrome();
 }
 
 void DafeiyuDisplay::ApplyUiModeChrome() {
+    UpdateAudioConsumers();
     const bool sub = (ui_mode_ == kUiSubtitle);
     /* 字幕层要等开机动画彻底收完才露脸：boot_panel_ 在 boot_finished_ 之后
        还要留 700ms 展示「完成」，boot_finish_ms_ 归零才是真正收走。
@@ -1366,7 +1955,7 @@ void DafeiyuDisplay::ApplyUiModeChrome() {
            另外扩展主题（壁纸/翻页时钟）下也不能放肥鱼装饰，
            否则又是「壁纸左下角冒出肥鱼」那个老 bug。 */
         if (!InExtTheme()) {
-            pet_theme_show(1);
+            pet_theme_show(theme_ready_ && !CharacterCovered());
         }
         ApplySysBarStyle(false);
     }
@@ -1426,6 +2015,9 @@ void DafeiyuDisplay::UpdateSubIdleClock() {
 }
 
 void DafeiyuDisplay::BuildSubtitleUI() {
+    if (sub_root_ != nullptr) {
+        return;
+    }
     lv_obj_t* scr = lv_screen_active();
     if (scr == nullptr) {
         return;
@@ -1553,10 +2145,19 @@ void DafeiyuDisplay::BuildSubtitleUI() {
 }
 
 void DafeiyuDisplay::OnTick() {
+    /* 2026-11-17 心跳：本函数跑在 LVGL 任务里，tick 120ms 一次。
+       界面冻结时这行就喂不上，护栏 5 秒后打印任务表并自动重启。 */
+    SystemGuardNotifyLvgl();
     /* 模式选择列表最先处理：它盖在所有东西之上，且必须立刻响应按键 */
     ApplyModeSelectRequest();
     /* 菜单请求次之：它不依赖素材，哪怕 pet_image_ 还没就绪也要能用 */
     ApplyMenuRequest();
+    /* 2026-11-17 配网界面：1 秒节流自查（设备状态 + AP 是否真的开着）。
+       放在 pet_image_ 判空之前 —— 配网时角色素材可能全没就绪。 */
+    UpdateWifiConfigScreen();
+    if (activation_root_ != nullptr && !lv_obj_has_flag(activation_root_, LV_OBJ_FLAG_HIDDEN)) {
+        lv_obj_move_foreground(activation_root_);
+    }
     /* 2026-11-11 语音进入小车模式（SetChatMessage 置位）：写 NVS 落盘再重启。 */
     if (car_enter_req_) {
         car_enter_req_ = false;
@@ -1624,6 +2225,50 @@ void DafeiyuDisplay::OnTick() {
         }
         return;
     }
+    /* ── 2026-11-17 待机 UI / 对话 UI 物理隔离（用户级设计铁律）──
+       待机那套（时钟 / 天气 / 壁纸 / 主题装饰 / 角色动画 / 频谱 / 待机小动作）
+       只在 idle 时跑；一旦进入对话（connecting/listening/speaking），下面的
+       `!conv_active_` 门全部关掉，屏幕只保留对话 UI（呼吸球/声波条/字幕），
+       按键只留 BOOT 和音量键。回 idle 再恢复 —— 不再让待机的东西在对话态
+       白白吃 CPU/PSRAM/SPI 带宽。 */
+    const bool conv_now = (Application::GetInstance().GetDeviceState() != kDeviceStateIdle);
+    if (conv_now != conv_active_) {
+        conv_active_ = conv_now;
+        /* 2026-11-17 用户要求：对话时停掉天气任务（TLS 握手吃 CPU/堆）。 */
+        weather_set_paused(conv_now);
+        ESP_LOGI(TAG, "对话UI %s", conv_active_ ? "进入：待机层全部停摆" : "退出：待机层恢复");
+    }
+    /* 2026-11-19：对话态别解码看不见的角色动画。
+       唤醒黑层 wake_overlay_ 是 LV_OPA_COVER 全屏不透明、还 move_foreground 过
+       （见 SetWakeIndicator），它盖住期间角色 GIF 一帧都看不见，但
+       gd_render_frame（320x240 ARGB8888）+ 帧回调仍在 LVGL 任务里按 10fps 空转。
+       这里只切「是否下帧」，playing_ 不动 —— 一次性片段的收尾判据是 IsPlaying()，
+       不能在这里置 false。
+       ※ 2026-11-20 用户铁律（比上一版更彻底）：判据不是「有没有黑层」，
+         而是「这一层在屏幕上到底看不看得见」。角色 GIF 画到 pet_image_ 上，
+         而 pet_image_ 在下面几种情况下恒为隐藏（见 ApplyPetImageVisibility /
+         ApplyUiModeChrome），此时逐帧解码 + blit 完全是白烧 PSRAM/CPU：
+           · 主题引擎已接管（theme_ready_）—— 主题模式下角色由主题引擎自己画
+           · 字幕模式（kUiSubtitle）—— pet_image_ 被永久藏，屏上只留白卡片文字
+           · 唤醒黑层盖住（CharacterCovered）
+           · 小车模式（眼睛全屏，CharacterCovered 里已判）
+         只有「老立绘模式 + 没对话」才真看得见，那时候才下帧。 */
+    const bool char_covered = CharacterCovered();
+    const bool char_visible = LegacyPetActive() && !char_covered;
+    if (gif_) {
+        gif_->SetVisible(char_visible);
+    }
+    /* 黑层收起后把对话期间推迟的片段补装一次（见 PlayLocked 里那段说明）。
+       看不见时连装载一起推迟 —— 装载要释放旧画布再分配 ~300KB PSRAM。 */
+    if (gif_load_deferred_ && char_visible) {
+        gif_load_deferred_ = false;
+        /* ⚠️ 别覆盖已有的请求：回待机时 SetStatus(kIdle) 已经往 requested_ 里放了
+           kIdle，这里若无脑写 requested_ = current_（还是对话里的 wait/think），
+           待机就会停在「等待」动画上。只有没人请求时才用 current_ 补装。 */
+        if (requested_ == Clip::kNone && current_ != Clip::kNone) {
+            requested_ = current_;
+        }
+    }
     /* ── 2026-11-10 小车模式：全屏眼睛接管 ──
        眼睛建在活动屏幕上、菜单建在 top layer（永远在眼睛之上），
        长按 BOOT 的菜单照常可用（退出小车/配网/重启不受影响）。
@@ -1636,6 +2281,7 @@ void DafeiyuDisplay::OnTick() {
             car_exit_req_ = false;
             Settings s("lcd_display", true);
             s.SetInt("car_mode", 0);
+            s.SetInt("ui_mode", (int)kUiTheme);
             /* 2026-11-13：还原进入小车模式之前的方向（默认横屏）。
                竖屏主题 → 进小车 → 退出，必须还是竖屏。 */
             s.SetInt("lcd_mode", s.GetInt("car_prev_lcd", 1) != 0 ? 1 : 0);
@@ -1650,14 +2296,14 @@ void DafeiyuDisplay::OnTick() {
            列表建得早、眼睛建得晚，SetActive 一提顶就把整屏列表盖掉，
            表现为「小车模式重启后抢在开机选择界面提前启动」。
            列表收起（3 秒超时或按键确认）后下一 tick 自然会放出来。 */
-        if (car_face_ != nullptr && !car_face_shown_ && !mode_sel_active_ &&
+        if (car_face_ != nullptr && !car_face_shown_ && !mode_sel_active_ && !previewing_ &&
             boot_finished_ && boot_finish_ms_ == 0) {
             car_face_shown_ = true;
             car_face_->SetEmotion(xfacetft::XF_NEUTRAL);
             /* 2026-11-11 修正「开机先闪一下脸再变时钟」：
                开机状态必然是待机，先把时钟摆好再放出整层，第一帧就是时钟。
                以前是先 SetActive（显示脸）等下一次 SetStatus 才切时钟，多闪一帧脸。 */
-            car_face_->ShowClock(true);
+            car_face_->ShowClock(!car_face_only_ && car_status_last_ <= 0);
             car_face_->SetActive(true);
             /* SetActive 内部会 move_foreground 抢最顶层，把频谱压下去。
                频谱若正在显示，补提一次（只在放出表情这一刻做，不是每帧）。 */
@@ -1697,7 +2343,15 @@ void DafeiyuDisplay::OnTick() {
            的 UpdateSpectrum() 永远执行不到 —— 放音乐屏幕底部什么都没有。
            层级只在「首次显示」时由 UpdateSpectrum 内部提一次，不在这里每帧
            move_foreground（那会把长按菜单/开机面板盖掉，11-10 第三版教训）。 */
-        UpdateSpectrum();
+        /* 2026-11-17：频谱是待机/音乐的装饰，纯对话时不画（省 CPU + SPI）。
+           ⚠️ spec_visible_ 必须进条件：音乐结束的收尾（藏全屏黑底频谱 +
+           把表情 SetActive(true) 还回来）写在 UpdateSpectrum 的隐藏分支里，
+           而打断后正是「conv_active_=true 且 music_playing_=false」——
+           不加这一项就整条跳过，收尾永远不执行 → 只剩黑屏、表情没了。
+           收尾只跑一帧（之后 spec_visible_=false），不增加常态开销。 */
+        if (!conv_active_ || music_playing_ || spec_visible_) {
+            UpdateSpectrum();
+        }
         return;
     }
     // 网页验收接口请求的片段：HTTP 回调跑在别的线程，当时只置了 debug_clip_ 标记，
@@ -1724,7 +2378,7 @@ void DafeiyuDisplay::OnTick() {
 
     // 主题引擎 tick。开机动画期间不跑 —— 那段时间画面由 boot_panel_ 主导，
     // 跑了也看不见，白白占 CPU。
-    if (boot_finished_ && theme_ready_ && !car_mode_) {
+    if (boot_finished_ && !car_mode_) {
         const uint32_t now = lv_tick_get();
         // TODO: 小时目前写死 12。pet_idle_plan 用它判断「深夜该打哈欠」之类，
         // 等时钟接入后换成真实小时。
@@ -1740,14 +2394,14 @@ void DafeiyuDisplay::OnTick() {
         /* 交换式取值：HTTP 那侧可能正好在同一瞬间写入新请求，
            先读后清会把新请求吞掉（用户表现为「点第二下没反应」）。 */
         const int32_t vc = __atomic_exchange_n(&view_cmd_, (int32_t)-1, __ATOMIC_SEQ_CST);
-        if (vc >= 0 && !theme_ready_) {
-            /* 引擎还没立起来（开机存档分流会走到这）：原样放回，下一帧再试，
-               否则 ApplyThemeTo 会在第一行 return，开机存档就被吞了。 */
-            __atomic_store_n(&view_cmd_, vc, __ATOMIC_SEQ_CST);
-        } else if (vc >= 0) {
+        if (vc >= 0) {
             const int vid = (int)(vc & 0xFFFF);
             const bool persist = (vc & 0x10000) != 0;
-            if (vid == WebCurrentView()) {
+            const bool view_ready = vid == kThemeClockExt ? fclock_canvas_ != nullptr
+                                    : vid == kThemeWallpaperExt
+                                        ? wallpaper_buf_ != nullptr || wallpaper_hint_ != nullptr
+                                        : theme_ready_;
+            if (vid == WebCurrentView() && view_ready) {
                 if (persist) {
                     SaveCurrentTheme((pet_theme_id_t)vid);
                 }
@@ -1769,42 +2423,46 @@ void DafeiyuDisplay::OnTick() {
              CPU 直接留给音频解码，这是「对话卡顿」的显示侧减负。
            恢复时机：回肥鱼主题 / 唤醒结束，条件重新满足时 tick 自然续上
            （引擎内部状态都在，无需重置）。 */
-        if (ext_theme_ < 0 && wake_state_ == 0) {
-        pet_idle_plan_tick(now, 12);
-        pet_theme_tick(now);
-        pet_emotes_tick(now);
-        // 角色和装饰不在同一个父容器里（装饰在主题的 s_cont 下，角色在屏幕上），
-        // pet_theme_start 里那次 move_foreground 只在当时有效，装饰后续重建/重排
-        // 会把角色压到下面 —— 实测角色脚被从左往右飘的蓝色线条（云朵/波纹）盖住。
-        // 所以每帧把角色拉回最前。
-        // 主题轮播（调试用）：每 kThemeCycleMs 切到下一套，并在串口打印名字。
-        // 想固定只看某一套：把 kThemeCycleMs 改成 0，再把 SetupUI 里
-        // pet_theme_start(PET_THEME_IDLE, ...) 换成想要的 id。
-        if (kThemeCycleMs > 0 && lv_tick_elaps(s_theme_cycle_ms) > kThemeCycleMs) {
-            s_theme_cycle_ms = now;
-            pet_theme_id_t id = (pet_theme_id_t)((pet_theme_current() + 1) % PET_THEME_N);
-            lv_obj_t *np = pet_theme_start(id, lv_scr_act());
-            if (np != nullptr) {
-                /* 注意：这里不能调 pet_emotes_init()！
-                   s_pet 是复用的（pet_themes.c 里 if (!s_pet) 才创建），
-                   而且 init 是「初始化」语义，反复调用会累积动画/定时器 ——
-                   开着轮播时机器不断重启就是这么来的。切换只需 set 动作。 */
-                // 主题配套动作：pet_theme_action() 返回该主题对应的 pet_emote_t。
-                // 之前只切背景不切动作，所以每套主题看起来角色都在发呆。
-                pet_emotes_set((pet_emote_t)pet_theme_action(id));
-                ApplyPetFix(np);
-                theme_pet_ = np;
-                pet_emotes_rebase();
-                ESP_LOGI(TAG, "主题轮播 -> %d %s", (int)id, pet_theme_name(id));
+        if (theme_ready_ && ext_theme_ < 0 && wake_state_ == 0 && !conv_active_ &&
+            !CharacterCovered() && !mode_sel_active_) {
+            pet_idle_plan_tick(now, 12);
+            pet_theme_tick(now);
+            pet_emotes_tick(now);
+            // 角色和装饰不在同一个父容器里（装饰在主题的 s_cont 下，角色在屏幕上），
+            // pet_theme_start 里那次 move_foreground 只在当时有效，装饰后续重建/重排
+            // 会把角色压到下面 —— 实测角色脚被从左往右飘的蓝色线条（云朵/波纹）盖住。
+            // 所以每帧把角色拉回最前。
+            // 主题轮播（调试用）：每 kThemeCycleMs 切到下一套，并在串口打印名字。
+            // 想固定只看某一套：把 kThemeCycleMs 改成 0，再把 SetupUI 里
+            // pet_theme_start(PET_THEME_IDLE, ...) 换成想要的 id。
+            if (kThemeCycleMs > 0 && lv_tick_elaps(s_theme_cycle_ms) > kThemeCycleMs) {
+                s_theme_cycle_ms = now;
+                pet_theme_id_t id = (pet_theme_id_t)((pet_theme_current() + 1) % PET_THEME_N);
+                lv_obj_t* np = pet_theme_start(id, lv_scr_act());
+                if (np != nullptr) {
+                    /* 注意：这里不能调 pet_emotes_init()！
+                       s_pet 是复用的（pet_themes.c 里 if (!s_pet) 才创建），
+                       而且 init 是「初始化」语义，反复调用会累积动画/定时器 ——
+                       开着轮播时机器不断重启就是这么来的。切换只需 set 动作。 */
+                    // 主题配套动作：pet_theme_action() 返回该主题对应的 pet_emote_t。
+                    // 之前只切背景不切动作，所以每套主题看起来角色都在发呆。
+                    pet_emotes_set((pet_emote_t)pet_theme_action(id));
+                    ApplyPetFix(np);
+                    theme_pet_ = np;
+                    pet_emotes_rebase();
+                    ESP_LOGI(TAG, "主题轮播 -> %d %s", (int)id, pet_theme_name(id));
+                }
             }
-        }
-        if (theme_pet_ != nullptr) {
-            lv_obj_move_foreground(theme_pet_);
-        }
-        }   /* end: ext_theme_ < 0 && wake_state_ == 0 */
+            if (theme_pet_ != nullptr) {
+                lv_obj_move_foreground(theme_pet_);
+            }
+        } /* end: ext_theme_ < 0 && wake_state_ == 0 */
     }
 
-    UpdateStatusBar();   // 内部有 3 秒节流
+    /* 2026-11-17 对话态不刷状态栏（电量/WiFi 属于待机信息） */
+    if (!conv_active_) {
+        UpdateStatusBar();  // 内部有 3 秒节流
+    }
 
     /* 记录 LVGL 任务栈的最低水位（剩余字节数），写进 RTC 内存 —— panic 重启后
        仍然保留，所以崩一次就能在 /api/state 看到当时栈还剩多少。
@@ -1817,7 +2475,12 @@ void DafeiyuDisplay::OnTick() {
     }
 
     /* ── 2026-11-05 音乐可视化 + 浮层收尾 ── */
-    UpdateSpectrum();
+    /* 2026-11-17：对话态只放音乐频谱（用户明确要的），其它装饰一律不画。
+       spec_visible_ 同样要放行 —— 理由见上面小车模式分支：
+       音乐被打断后要学会把频谱收掉、把表情还回来。 */
+    if (!conv_active_ || music_playing_ || spec_visible_) {
+        UpdateSpectrum();
+    }
     /* 歌名条：只在音乐没在放时才按 20 秒倒计时收 —— 放歌中不倒计时
        （用户反馈「名字显示一会就没了」）。音乐停止由 SetMusicPlaying(false)
        立刻收，倒计时只是 MCP 兜底流程的保险。 */
@@ -1849,7 +2512,8 @@ void DafeiyuDisplay::OnTick() {
         clock_close_req_ = false;
         CloseClockMode();
     }
-    if (clock_mode_visible_) {
+    /* 2026-11-17 对话态停翻页/天气时钟：它是待机 UI，对话时屏幕该只有对话内容 */
+    if (clock_mode_visible_ && !conv_active_ && !previewing_ && !mode_sel_active_) {
         ClockTick();
     }
 
@@ -1857,7 +2521,9 @@ void DafeiyuDisplay::OnTick() {
        ApplyFaceMode 是幂等的（状态没变就只做两次标志位比较），每帧调无妨；
        这样网页开关一改、或开机/唤醒状态一变，下一帧就能自动纠正。 */
     ApplyFaceMode();
-    if (face_root_ != nullptr && !lv_obj_has_flag(face_root_, LV_OBJ_FLAG_HIDDEN)) {
+    /* 2026-11-17 对话态不跑大眼睛待机动画（那是待机 UI 的一部分） */
+    if (!conv_active_ && face_root_ != nullptr &&
+        !lv_obj_has_flag(face_root_, LV_OBJ_FLAG_HIDDEN)) {
         AnimateEyes(lv_tick_get());
     }
 
@@ -2013,17 +2679,34 @@ void DafeiyuDisplay::OnTick() {
     }
 
     ApplyRefrPeriod();
-    ApplyConfigIfChanged();
-    HandlePetAction();
-    UpdateStatusBars(false);
+    /* 2026-11-19：对话中跳过纯装饰类刷新。
+       这几项对话时屏上根本不看，但每个 tick 仍在跑 LVGL 调用：
+         · ApplyConfigIfChanged —— 每 tick 比一次配置版本号（对话结束会立刻补上）
+         · HandlePetAction      —— 养成玩法已删，目前是空壳
+         · UpdateStatusBars     —— 三条养成条早已无真实数据，固定 100，白刷文本
+         · UpdateIpLabel        —— 5 秒一次刷底部 IP 文本
+       UpdateBootScreen 必须留在外面：开机面板的收尾只在这里做。 */
+    const auto dev_state = Application::GetInstance().GetDeviceState();
+    const bool conv_active = (dev_state == kDeviceStateConnecting ||
+                              dev_state == kDeviceStateListening ||
+                              dev_state == kDeviceStateSpeaking);
+    if (!conv_active) {
+        ApplyConfigIfChanged();
+        HandlePetAction();
+        UpdateStatusBars(false);
+        UpdateIpLabel();
+    }
     UpdateBootScreen();
-    UpdateIpLabel();
 
     // 系统消息别一直挂着（下载进度这类会不断刷，靠这个超时收摊）
     if (sys_msg_ms_ != 0 && lv_tick_elaps(sys_msg_ms_) > 20000) {
         ShowSystemMessage("");
         sys_msg_ms_ = 0;
     }
+
+    /* 配网独立面板：判据只看 AP 是否真开着，不受设备状态影响
+       （配网中按 BOOT 会切 AudioTesting，靠状态判会被收掉） */
+    UpdateWifiConfigScreen();
 }
 
 void DafeiyuDisplay::ApplyConfigIfChanged() {
@@ -2031,7 +2714,7 @@ void DafeiyuDisplay::ApplyConfigIfChanged() {
        这段原本会按网页配置设置背景色并显示壁纸，而壁纸是 320x240 的全屏对象，
        一显示就盖在主题背景之上。因为配置是异步就绪的（版本号要过一会儿才变），
        现象就是用户实测的「开机正常、过一会儿渐变背景又出来把主题盖住」。 */
-    if (theme_ready_) {
+    if (!LegacyPetActive()) {
         return;
     }
     const uint32_t version = ConfigVersion();
@@ -2048,31 +2731,6 @@ void DafeiyuDisplay::ApplyConfigIfChanged() {
 
     ApplyLayout(cfg.layout == Layout::kInfo);
 
-    // 壁纸：网页上传后版本号会变，这里重读数据（2026-11-06 起
-    // 自定义壁纸只在壁纸主题显示，这里只更新数据不管显隐）
-    if (HasWallpaper()) {
-        if (wallpaper_buf_ == nullptr) {
-            wallpaper_buf_ = static_cast<uint8_t*>(
-                heap_caps_malloc(kWallpaperBytes, MALLOC_CAP_SPIRAM));
-        }
-        if (wallpaper_buf_ != nullptr &&
-            LoadWallpaper(wallpaper_buf_, kWallpaperBytes)) {
-            wallpaper_dsc_.header.magic = LV_IMAGE_HEADER_MAGIC;
-            wallpaper_dsc_.header.cf = LV_COLOR_FORMAT_RGB565;
-            wallpaper_dsc_.header.flags = 0;
-            wallpaper_dsc_.header.w = kWallpaperW;
-            wallpaper_dsc_.header.h = kWallpaperH;
-            wallpaper_dsc_.header.stride = kWallpaperW * 2;
-            wallpaper_dsc_.data = wallpaper_buf_;
-            wallpaper_dsc_.data_size = kWallpaperBytes;
-            lv_image_set_src(wallpaper_image_, &wallpaper_dsc_);
-            if (ext_theme_ == kThemeWallpaperExt) {
-                lv_obj_remove_flag(wallpaper_image_, LV_OBJ_FLAG_HIDDEN);
-            } else {
-                lv_obj_add_flag(wallpaper_image_, LV_OBJ_FLAG_HIDDEN);
-            }
-        }
-    }
     ESP_LOGI(TAG, "ui config v%u: bg=#%06X clock=%d wallpaper=%d", (unsigned)version,
              (unsigned)(cfg.bg_color & 0xFFFFFF), cfg.clock_enabled ? 1 : 0,
              HasWallpaper() ? 1 : 0);
@@ -2090,9 +2748,18 @@ void DafeiyuDisplay::ApplyRefrPeriod() {
     // 只在 TTS 播放（含它前后那一小段）降帧，其余时刻保持顺滑
     // 2026-11-06：放歌期间也降帧 —— 音乐解码 + 频谱 + 角色动画三份 PSRAM/SPI
     // 带宽同时吃紧，20fps 对观感几乎无影响，但能给解码让出明显裕量。
-    const bool talking = (base_ == Clip::kSpeak) || (current_ == Clip::kSpeak) ||
-                         music_playing_ || car_mode_;
-    const uint32_t want = talking ? kRefrSpeakMs : kRefrIdleMs;
+    const bool talking =
+        (base_ == Clip::kSpeak) || (current_ == Clip::kSpeak) || music_playing_ || car_mode_;
+    /* 2026-11-20 用户铁律：对话中不看屏幕的东西全停。
+       conv_active_（connecting/listening/speaking）期间屏上只会变两样：
+       对话球 + 字幕文字，所以刷新直接降到 200ms；放歌例外（歌词/频谱要跟）。 */
+    uint32_t want = talking ? kRefrSpeakMs : kRefrIdleMs;
+    /* ⚠️ 必须用 wake_state_ 而不是只有 conv_active_：开机阶段（starting/activating）
+       device state 也不是 idle，但那时屏上是开机动画，需要 30fps。
+       wake_state_ 只在真正进对话（连接中/聆听/说话）时才非 0。 */
+    if (wake_state_ != 0 && conv_active_ && !music_playing_) {
+        want = kRefrTalkMs;
+    }
     if (want == refr_period_ms_) {
         return;
     }
@@ -2151,13 +2818,10 @@ static inline bool ViewIdValid(int id) {
 }
 
 bool DafeiyuDisplay::WebSetView(int id) {
-    if (id == kThemeWallpaperExt && !HasWallpaper()) {
-        return false;   /* 还没上传过壁纸，别让它切过去看黑屏 */
-    }
     if (!ViewIdValid(id)) {
         return false;
     }
-    view_cmd_ = MakeViewCmd(id, false);   /* 预览：只上屏，不写 NVS */
+    view_cmd_ = MakeViewCmd(id, false); /* 预览：只上屏，不写 NVS */
     return true;
 }
 
@@ -2165,7 +2829,7 @@ bool DafeiyuDisplay::WebSaveView() {
     /* 刚点完预览、tick 还没消费时，按「用户看到的目标」存，别存成旧的那套。 */
     const int32_t vc = view_cmd_;
     const int id = (vc >= 0) ? (int)(vc & 0xFFFF) : WebCurrentView();
-    if ((id == kThemeWallpaperExt && !HasWallpaper()) || !ViewIdValid(id)) {
+    if (!ViewIdValid(id)) {
         return false;
     }
     SaveCurrentTheme((pet_theme_id_t)id);
@@ -2180,18 +2844,12 @@ bool DafeiyuDisplay::WebSaveView() {
     return true;
 }
 
-int DafeiyuDisplay::WebDefaultView() const {
-    return (int)LoadSavedTheme();
-}
+int DafeiyuDisplay::WebDefaultView() const { return (int)LoadSavedTheme(); }
 
-int DafeiyuDisplay::WebLastPetTheme() const {
-    /* 扩展主题下 pet_theme_current() 仍是最后那套肥鱼（引擎没被重建），
-       正是「点主题按钮回上次那套」想要的值。 */
-    return (int)pet_theme_current();
-}
+int DafeiyuDisplay::WebLastPetTheme() const { return last_pet_theme_; }
 
 int DafeiyuDisplay::WebCurrentView() const {
-    return ext_theme_ >= 0 ? ext_theme_ : (int)pet_theme_current();
+    return ext_theme_ >= 0 ? ext_theme_ : last_pet_theme_;
 }
 
 int DafeiyuDisplay::WebClockStyle(int n, bool persist) {
@@ -2218,24 +2876,29 @@ const char* DafeiyuDisplay::WebThemeName(int id) const {
 }
 
 void DafeiyuDisplay::ApplyThemeSwitch(int dir) {
-    if (!theme_ready_) return;
-    /* 2026-11-06 用户定稿：双击音量键按当前视图分流 ——
-       时钟主题下切「时钟样式」；壁纸没有样式，直接忽略；
-       大肥鱼系列照旧切主题（9 套循环，绝不误入时钟/壁纸）。 */
+    /* 时钟主题仍切换时钟样式；角色主题与壁纸组成双向循环。 */
     if (ext_theme_ == kThemeClockExt) {
         CycleClockStyle(dir);
         return;
     }
-    if (ext_theme_ == kThemeWallpaperExt) {
-        return;   /* 壁纸双击无效（用户要求） */
+    const int n = (int)PET_THEME_N + 1;
+    const int cur = ext_theme_ == kThemeWallpaperExt ? (int)PET_THEME_N : (int)pet_theme_current();
+    const int next = ((cur + dir) % n + n) % n;
+    ApplyThemeTo(next == (int)PET_THEME_N ? kThemeWallpaperExt : next);
+}
+
+void DafeiyuDisplay::ReleasePetTheme() {
+    if (!theme_ready_) {
+        return;
     }
-    const int n = (int)PET_THEME_N;
-    const int cur = (int)pet_theme_current();
-    ApplyThemeTo(((cur + dir) % n + n) % n);
+    pet_idle_plan_enable(false);
+    pet_theme_stop();
+    theme_pet_ = nullptr;
+    theme_ready_ = false;
+    ESP_LOGI(TAG, "角色主题资源已释放");
 }
 
 void DafeiyuDisplay::ApplyThemeTo(int id, bool persist) {
-    if (!theme_ready_) return;
     if (id < 0 || id >= (int)PET_THEME_N) {
         /* ── 扩展主题（100=翻页时钟 / 101=自定义壁纸）──
            不走 pet_theme_start：引擎那 9 套都是「角色 + 装饰」，而这两套
@@ -2251,14 +2914,8 @@ void DafeiyuDisplay::ApplyThemeTo(int id, bool persist) {
                 CloseWallpaperTheme();
             }
             ext_theme_ = id;
-            pet_theme_pause(true);   // 引擎装饰停掉，省 CPU/内存
-            pet_theme_show(0);       /* ⚠️ 装饰容器(s_cont)也藏掉 —— 2026-11-06
-                                        用户报「壁纸下左下角冒出肥鱼几秒」：角色
-                                        (theme_pet_)和装饰容器是两个对象，之前只
-                                        藏了角色，装饰层压在壁纸上露了出来。 */
-            if (theme_pet_ != nullptr) {
-                lv_obj_add_flag(theme_pet_, LV_OBJ_FLAG_HIDDEN);   // 角色让位
-            }
+            ReleasePetTheme();
+            StopGifLocked();
             /* 2026-11-15 字幕模式下不铺这两个全屏层（字幕要独占屏幕），
                但 ext_theme_ 照记，切回主题模式时还能恢复上次那套。 */
             if (ui_mode_ != kUiSubtitle) {
@@ -2270,7 +2927,7 @@ void DafeiyuDisplay::ApplyThemeTo(int id, bool persist) {
             }
             /* 网页预览（persist=false）不上记忆，等用户点「保存为开机默认」 */
             if (persist) {
-                SaveCurrentTheme((pet_theme_id_t)id);   // 断电记忆同普通主题
+                SaveCurrentTheme((pet_theme_id_t)id);  // 断电记忆同普通主题
             }
             ESP_LOGI(TAG, "切扩展主题 -> %d%s", id, persist ? "" : "（预览，未记忆）");
         }
@@ -2284,13 +2941,6 @@ void DafeiyuDisplay::ApplyThemeTo(int id, bool persist) {
         }
         CloseWallpaperTheme();
         ext_theme_ = -1;
-        if (theme_pet_ != nullptr && ui_mode_ != kUiSubtitle) {
-            lv_obj_remove_flag(theme_pet_, LV_OBJ_FLAG_HIDDEN);
-        }
-        pet_theme_pause(false);
-        if (ui_mode_ != kUiSubtitle) {
-            pet_theme_show(1);   /* 装饰容器跟角色一起回来 */
-        }
     }
 
     /* ⚠️ 2026-11-01 崩溃修复（addr2line 定位，勿删）：
@@ -2302,26 +2952,47 @@ void DafeiyuDisplay::ApplyThemeTo(int id, bool persist) {
        （实测表现为「双击切主题必重启」「开轮播时不断重启」）。
        顺序必须是：移回 screen → 切主题(删容器) → 再搬到 top layer。 */
     s_panic_trace.count++;
-    PanicMark(1);   // 1 = 已算出目标主题，准备调 pet_theme_start
+    PanicMark(1);  // 1 = 已算出目标主题，准备调 pet_theme_start
 
     /* 角色现在常驻 screen（见 ApplyPetFix），切主题前不再需要 set_parent
        移来移去 —— 而 set_parent 正是 lv_event_mark_deleted() 崩野指针的诱因。 */
 
-    PanicMark(2);   // 2 = 准备调 pet_theme_start（内部会删旧容器）
-    lv_obj_t *np = pet_theme_start((pet_theme_id_t)id, lv_scr_act());
-    PanicMark(3);   // 3 = pet_theme_start 已返回（旧容器已删、新容器已建）
-    if (np == nullptr) return;
-    /* ⚠️ 不要调 pet_emotes_init()：s_pet 是复用的，而且重复 init 会累积
-       动画/定时器 —— 之前开着轮播时机器不断重启就是这么来的。 */
-    pet_emotes_set((pet_emote_t)pet_theme_action((pet_theme_id_t)id));
-    PanicMark(4);   // 4 = 动作已设（会切换角色贴图）
-    ApplyPetFix(np);
-    PanicMark(5);   // 5 = 角色已搬回 top layer
-    theme_pet_ = np;
-    pet_emotes_rebase();
-    /* 切完主题重新按开关设一次：关着就别让随机编排把配套动作覆盖掉。 */
+    PanicMark(2);  // 2 = 准备调 pet_theme_start（内部会删旧容器）
+    const bool first = !theme_ready_;
+    if (first) {
+        auto* theme = static_cast<LvglTheme*>(GetTheme());
+        auto text_font = theme != nullptr ? theme->text_font() : nullptr;
+        const lv_font_t* font =
+            text_font != nullptr ? SafeFont(text_font->font(), "角色主题") : nullptr;
+        pet_theme_set_fonts(&lv_font_montserrat_48,
+                            font != nullptr ? font : &font_noto_sans_basic_20_4);
+    }
+    lv_obj_t* np = pet_theme_start((pet_theme_id_t)id, lv_scr_act());
+    PanicMark(3);  // 3 = pet_theme_start 已返回（旧容器已删、新容器已建）
+    if (np == nullptr)
+        return;
+    if (first) {
+        pet_emotes_init(np);
+        pet_idle_plan_init();
+    }
     pet_idle_plan_enable(s_auto_emote_);
-    PanicMark(0);   // 0 = 整个切换正常走完
+    pet_emotes_set((pet_emote_t)pet_theme_action((pet_theme_id_t)id));
+    PanicMark(4);  // 4 = 动作已设（会切换角色贴图）
+    ApplyPetFix(np);
+    PanicMark(5);  // 5 = 角色已搬回 top layer
+    theme_pet_ = np;
+    theme_ready_ = true;
+    last_pet_theme_ = id;
+    pet_emotes_rebase();
+    pet_theme_pause(false);
+    const bool visible = ui_mode_ == kUiTheme && !CharacterCovered();
+    pet_theme_show(visible);
+    if (visible && boot_finished_) {
+        lv_obj_remove_flag(theme_pet_, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(theme_pet_, LV_OBJ_FLAG_HIDDEN);
+    }
+    PanicMark(0);  // 0 = 整个切换正常走完
 
     /* 切换成功后写 NVS：断电/重启后开机默认就是这一套。
        放在所有步骤都成功之后 —— 崩在半路时不写，存档不会指向一个没建起来的主题。
@@ -2402,7 +3073,7 @@ void DafeiyuDisplay::SetClockVisible(bool visible) {
     /* 主题自带时钟，接管后旧时钟卡片必须保持隐藏 ——
        否则 idle 时它会被显示出来盖在主题上。 */
     /* 2026-11-15 字幕模式下时钟面板永远不许出来（会盖住字幕） */
-    if (visible && !theme_ready_ && ui_mode_ != kUiSubtitle) {
+    if (visible && LegacyPetActive()) {
         lv_obj_remove_flag(clock_panel_, LV_OBJ_FLAG_HIDDEN);
     } else {
         lv_obj_add_flag(clock_panel_, LV_OBJ_FLAG_HIDDEN);
@@ -2576,7 +3247,7 @@ void DafeiyuDisplay::PlayBootTransition() {
        放角色的这条路径就是元凶 —— tick 早把角色藏好切进壁纸主题了，
        700ms 后白幕收起这段又把它放出来（top layer，左下角站位）。
        扩展主题（时钟/壁纸）下绝不放，回肥鱼由 ApplyThemeTo 统一恢复。 */
-    if (ext_theme_ < 0 && ui_mode_ != kUiSubtitle && theme_pet_ != nullptr) {
+    if (ext_theme_ < 0 && ui_mode_ != kUiSubtitle && theme_pet_ != nullptr && !CharacterCovered()) {
         lv_obj_remove_flag(theme_pet_, LV_OBJ_FLAG_HIDDEN);
     }
 }
@@ -2714,7 +3385,7 @@ void DafeiyuDisplay::FinishBootScreen() {
        现在保持隐藏，等 PlayBootTransition() 里连白幕一起淡入。
        兜底：万一白幕对象没建起来，还是按老逻辑立刻显示，别让角色一直藏着。 */
     if (boot_flash_ == nullptr && ext_theme_ < 0 && ui_mode_ != kUiSubtitle &&
-        theme_pet_ != nullptr) {
+        theme_pet_ != nullptr && !CharacterCovered()) {
         lv_obj_remove_flag(theme_pet_, LV_OBJ_FLAG_HIDDEN);
     }
 }
@@ -2725,47 +3396,74 @@ void DafeiyuDisplay::ShowSystemMessage(const char* text) {
     }
     if (text == nullptr || text[0] == '\0') {
         lv_obj_add_flag(sys_label_, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(sys_code_label_, LV_OBJ_FLAG_HIDDEN);
         return;
     }
     lv_label_set_text(sys_label_, text);
     lv_obj_remove_flag(sys_label_, LV_OBJ_FLAG_HIDDEN);
-    sys_msg_ms_ = lv_tick_get();  // 20 秒后自动收掉，别永久挂在屏幕上
+    sys_msg_ms_ = lv_tick_get();
+}
 
-    // 消息里那串连续数字可能是激活验证码，单独放大显示。
-    // 但这条通道也过素材下载进度（"42% 200KB/s"），所以两边都不能是
-    // 字母 / % / / / . / 空格紧邻，否则会把 “1234KB/s” 认成验证码
-    char code[16] = {0};
-    size_t best = 0;
-    const char* p = text;
-    while (*p != '\0') {
-        size_t n = 0;
-        while (p[n] >= '0' && p[n] <= '9') {
-            n++;
+void DafeiyuDisplay::SetActivationCode(const std::string& code, const std::string& message) {
+    DisplayLockGuard lock(this);
+    if (code.empty() && message.empty()) {
+        if (activation_root_ != nullptr) {
+            lv_obj_delete(activation_root_);
+            activation_root_ = nullptr;
+            activation_code_label_ = nullptr;
+            activation_message_label_ = nullptr;
         }
-        if (n >= 4 && n > best) {  // 至少 4 位才候选
-            const char prev = (p == text) ? '\0' : p[-1];
-            const char next = p[n];
-            auto noisy = [](char c) {
-                return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '%' ||
-                       c == '/' || c == '.' || c == ':' || c == 'x' || c == '*';
-            };
-            if (!noisy(prev) && !noisy(next)) {
-                best = n;
-                const size_t len = n < sizeof(code) - 1 ? n : sizeof(code) - 1;
-                memcpy(code, p, len);
-                code[len] = '\0';
+        ShowSystemMessage("");
+        return;
+    }
+
+    if (activation_root_ == nullptr) {
+        // top layer 保证验证码不被开机动画、字幕或小车表情遮住。
+        activation_root_ = lv_obj_create(lv_layer_top());
+        lv_obj_remove_style_all(activation_root_);
+        lv_obj_set_size(activation_root_, LV_HOR_RES, LV_VER_RES);
+        lv_obj_set_style_bg_color(activation_root_, lv_color_hex(0x05070C), 0);
+        lv_obj_set_style_bg_opa(activation_root_, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(activation_root_, LV_OBJ_FLAG_SCROLLABLE);
+
+        auto* title = lv_label_create(activation_root_);
+        lv_obj_set_width(title, LV_HOR_RES - 24);
+        lv_obj_set_style_text_font(title, &font_noto_sans_basic_20_4, 0);
+        lv_obj_set_style_text_color(title, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_text_align(title, LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_text(title, Lang::Strings::ACTIVATION);
+        lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 14);
+
+        activation_code_label_ = lv_label_create(activation_root_);
+        lv_obj_set_width(activation_code_label_, LV_HOR_RES - 24);
+        lv_obj_set_style_text_color(activation_code_label_, lv_color_hex(0xFFD166), 0);
+        lv_obj_set_style_text_align(activation_code_label_, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_align(activation_code_label_, LV_ALIGN_TOP_MID, 0, 66);
+
+        activation_message_label_ = lv_label_create(activation_root_);
+        lv_obj_set_size(activation_message_label_, LV_HOR_RES - 24, LV_VER_RES - 140);
+        lv_obj_set_style_text_color(activation_message_label_, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_text_align(activation_message_label_, LV_TEXT_ALIGN_CENTER, 0);
+        lv_label_set_long_mode(activation_message_label_, LV_LABEL_LONG_WRAP);
+        lv_obj_align(activation_message_label_, LV_ALIGN_TOP_MID, 0, 130);
+    }
+
+    const lv_font_t* message_font = &font_noto_sans_basic_14_1;
+    if (auto* theme = static_cast<LvglTheme*>(GetTheme())) {
+        auto font = theme->text_font();
+        if (font != nullptr) {
+            if (const auto* candidate = SafeFont(font->font(), "激活提示")) {
+                message_font = candidate;
             }
         }
-        p += (n > 0) ? n : 1;
     }
-    if (best > 0) {
-        lv_label_set_text(sys_code_label_, code);
-        lv_obj_remove_flag(sys_code_label_, LV_OBJ_FLAG_HIDDEN);
-        ESP_LOGI(TAG, "system message with code: %s", code);
-    } else {
-        lv_obj_add_flag(sys_code_label_, LV_OBJ_FLAG_HIDDEN);
-    }
+    lv_obj_set_style_text_font(activation_message_label_, message_font, 0);
+    lv_obj_set_style_text_font(activation_code_label_,
+                               code.size() <= 6 ? &lv_font_montserrat_48 : &lv_font_montserrat_28,
+                               0);
+    lv_label_set_text(activation_code_label_, code.c_str());
+    lv_label_set_text(activation_message_label_, message.c_str());
+    lv_obj_remove_flag(activation_root_, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(activation_root_);
 }
 
 uint32_t DafeiyuDisplay::notify_count_ = 0;
@@ -2774,7 +3472,7 @@ char DafeiyuDisplay::last_notify_buf_[64] = "";
 // ── 追查「音量胶囊不出现」────────────────────────────────────────────────
 // 接管而非改基类：既能记诊断数据，又不影响别的界面的行为。
 void DafeiyuDisplay::ShowNotification(const char* notification, int duration_ms) {
-    DisplayLockGuard lock(this);   /* 应用任务调用，会新建 LVGL 对象 */
+    DisplayLockGuard lock(this); /* 应用任务调用，会新建 LVGL 对象 */
     notify_count_++;
     snprintf(last_notify_buf_, sizeof(last_notify_buf_), "%s",
              notification != nullptr ? notification : "(null)");
@@ -2830,6 +3528,10 @@ void DafeiyuDisplay::UpdateStatusBar() {
         return;
     }
     last_status_ms_ = lv_tick_get();
+    if (ext_theme_ == kThemeWallpaperExt && wallpaper_buf_ == nullptr &&
+        wallpaper_hint_ != nullptr) {
+        UpdateWallpaperHint();
+    }
 
     // 电量走板子的标准接口（cam 板已经实现了 GetBatteryLevel），
     // 别在这里自己读 ADC —— 那边有均值滤波和分档表，重复造轮子只会得到不准的数。
@@ -2992,18 +3694,20 @@ void DafeiyuDisplay::UpdateSpectrum() {
     const uint32_t now = lv_tick_get();
 
     /* 音乐没放/开关关着：完全不读音频、不重绘 —— 零开销（顺便修音乐卡顿） */
-    if (!GetConfig().spectrum_enabled || !music_playing_) {
+    if (!GetConfig().spectrum_enabled || !music_playing_ || previewing_ || mode_sel_active_) {
         if (spec_visible_) {
             spec_visible_ = false;
             if (wake_orb_lv_ != nullptr && wake_orb_lv_->canvas != nullptr) {
                 lv_obj_remove_flag(wake_orb_lv_->canvas, LV_OBJ_FLAG_HIDDEN);
             }
             lv_obj_add_flag(spec_root_, LV_OBJ_FLAG_HIDDEN);
+            UpdateAudioConsumers();
             /* 2026-11-14 音乐结束 / 频谱开关关掉：把表情还回来。
                ⚠️ 只在确实显示过（spec_visible_ 为 true）时恢复：
                这里被每帧调用，无条件 SetActive(true) 会把用户手动藏起来的脸
                一直弹出来（SetActive 内部还会 move_foreground 抢层级）。 */
-            if (car_mode_ && car_face_ != nullptr) {
+            if (car_mode_ && car_face_ != nullptr && car_face_shown_ && !car_preview_hide_face_ &&
+                !mode_sel_active_) {
                 car_face_->SetActive(true);
             }
         }
@@ -3051,6 +3755,7 @@ void DafeiyuDisplay::UpdateSpectrum() {
         }
         lv_obj_remove_flag(spec_root_, LV_OBJ_FLAG_HIDDEN);
         lv_obj_move_foreground(spec_root_);
+        UpdateAudioConsumers();
         /* 2026-11-14 用户要求：放音乐时整块表情让位（屏幕只留 歌名/频谱/歌词）。
            SetActive(false) 会把全屏黑底 root_ 一起藏掉并暂停脸的定时器，
            比逐帧改透明度省算力。音乐结束时在隐藏分支里 SetActive(true) 交还。
@@ -3425,8 +4130,8 @@ void DafeiyuDisplay::ShowClockMode() {
     if (fclock_root_ == nullptr) {
         fclock_root_ = lv_obj_create(lv_layer_top());
         lv_obj_remove_style_all(fclock_root_);
-        lv_obj_set_size(fclock_root_, LV_HOR_RES, LV_VER_RES);
-        lv_obj_set_pos(fclock_root_, 0, 0);
+        lv_obj_set_size(fclock_root_, s_fc.W, s_fc.H);
+        lv_obj_center(fclock_root_);
         lv_obj_set_style_bg_color(fclock_root_,
             lv_color_hex((st.bg[0] << 16) | (st.bg[1] << 8) | st.bg[2]), 0);
         lv_obj_set_style_bg_opa(fclock_root_, LV_OPA_100, 0);   /* 全遮蔽主题 */
@@ -3448,9 +4153,9 @@ void DafeiyuDisplay::ShowClockMode() {
         auto theme = static_cast<LvglTheme*>(GetTheme());
         if (theme != nullptr) {
             auto tf = theme->text_font();
-            if (tf != nullptr && tf->font() != nullptr) {
-                lv_obj_set_style_text_font(fclock_date_, tf->font(), 0);
-            }
+            const lv_font_t* f = (tf != nullptr) ? SafeFont(tf->font(), "时钟日期") : nullptr;
+            lv_obj_set_style_text_font(fclock_date_, f != nullptr ? f : &font_noto_sans_basic_20_4,
+                                       0);
         }
     }
     /* 日期颜色/显隐随样式（极简样式整个藏掉日期行）。
@@ -3471,20 +4176,49 @@ void DafeiyuDisplay::ShowClockMode() {
     lv_obj_remove_flag(fclock_root_, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(fclock_root_);
     clock_mode_visible_ = true;
+    weather_init_cfg(WEATHER_API_HOST, WEATHER_API_KEY, WEATHER_LAT, WEATHER_LON);
     ClockTick();                   /* 立即出第一帧 */
+    if (CharacterCovered()) {
+        lv_obj_add_flag(fclock_root_, LV_OBJ_FLAG_HIDDEN);
+    }
     ESP_LOGI(TAG, "时钟模式: 打开");
 }
 
 void DafeiyuDisplay::CloseClockMode() {
     DisplayLockGuard lock(this);
+    weather_stop();
     clock_mode_visible_ = false;
     for (int i = 0; i < 4; i++) {
         fclock_anim_start_[i] = 0;
     }
-    if (fclock_root_ != nullptr) {
-        lv_obj_add_flag(fclock_root_, LV_OBJ_FLAG_HIDDEN);
+    scene_deinit();
+    if (fclock_canvas_ != nullptr) {
+        lv_image_cache_drop(lv_image_get_src(fclock_canvas_));
+        lv_image_set_src(fclock_canvas_, nullptr);
     }
-    ESP_LOGI(TAG, "时钟模式: 关闭");
+    if (fclock_root_ != nullptr) {
+        lv_obj_delete(fclock_root_);
+        fclock_root_ = nullptr;
+    }
+    heap_caps_free(fclock_buf_);
+    fclock_buf_ = nullptr;
+    fclock_canvas_ = fclock_date_ = nullptr;
+    wclock_time_ = wclock_desc_ = wclock_temp_ = wclock_sub_ = nullptr;
+    wclock_aqi_ = wclock_aqi_box_ = wclock_season_ = wx_lunar_ = nullptr;
+    for (auto& bar : wx_wifi_) {
+        bar = nullptr;
+    }
+    wx_batt_frame_ = wx_batt_fill_ = wx_tag_ = wx_sweep_ = nullptr;
+    wx_season_box_ = wx_rng_track_ = wx_rng_fill_ = wx_rng_dot_ = nullptr;
+    wx_rng_min_ = wx_rng_max_ = nullptr;
+    wclock_built_ = false;
+    wclock_last_draw_ms_ = wclock_tick_ms_ = 0;
+    wclock_last_min_ = 0xFFFF;
+    wclock_last_update_ = 0;
+    wclock_last_aqi_ = -1;
+    fclock_date_style_ = wx_dark_ = -1;
+    wx_status_ms_ = 0;
+    ESP_LOGI(TAG, "时钟模式: 关闭并释放显示资源");
 }
 
 /* ── 扩展主题「自定义壁纸」（2026-11-06）──
@@ -3497,14 +4231,21 @@ void DafeiyuDisplay::CloseClockMode() {
    这里无论开关状态，只要文件在就读进 LVGL。 */
 void DafeiyuDisplay::RefreshWallpaper() {
     DisplayLockGuard lock(this);
-    if (wallpaper_image_ == nullptr || !HasWallpaper()) {
+    if (ui_mode_ != kUiTheme || ext_theme_ != kThemeWallpaperExt || wallpaper_image_ == nullptr) {
+        return;
+    }
+    if (!HasWallpaper()) {
+        CloseWallpaperTheme();
+        ShowWallpaperTheme();
         return;
     }
     if (wallpaper_buf_ == nullptr) {
-        wallpaper_buf_ = static_cast<uint8_t*>(
-            heap_caps_malloc(kWallpaperBytes, MALLOC_CAP_SPIRAM));
+        wallpaper_buf_ =
+            static_cast<uint8_t*>(heap_caps_malloc(kWallpaperBytes, MALLOC_CAP_SPIRAM));
     }
+    lv_image_cache_drop(&wallpaper_dsc_);
     if (wallpaper_buf_ == nullptr || !LoadWallpaper(wallpaper_buf_, kWallpaperBytes)) {
+        CloseWallpaperTheme();
         return;
     }
     wallpaper_dsc_.header.magic = LV_IMAGE_HEADER_MAGIC;
@@ -3516,34 +4257,50 @@ void DafeiyuDisplay::RefreshWallpaper() {
     wallpaper_dsc_.data = wallpaper_buf_;
     wallpaper_dsc_.data_size = kWallpaperBytes;
     lv_image_set_src(wallpaper_image_, &wallpaper_dsc_);
-    /* ⚠️ 2026-11-06 用户定稿：自定义壁纸只在「壁纸主题」(101) 下显示 ——
-       大肥鱼主题用自己的背景/壁纸，角色绝不能叠在用户的壁纸上面。
-       肥鱼下的显隐由 ApplyThemeTo / CloseWallpaperTheme 收拾。 */
-    if (ext_theme_ == kThemeWallpaperExt) {
-        lv_obj_remove_flag(wallpaper_image_, LV_OBJ_FLAG_HIDDEN);
-        if (theme_pet_ != nullptr) {
-            lv_obj_add_flag(theme_pet_, LV_OBJ_FLAG_HIDDEN);
-        }
-        if (clock_panel_ != nullptr) {
-            lv_obj_move_foreground(clock_panel_);
-        }
-        if (status_bar_ != nullptr) {
-            lv_obj_move_foreground(status_bar_);
-        }
-    } else {
-        lv_obj_add_flag(wallpaper_image_, LV_OBJ_FLAG_HIDDEN);
-    }
+    /* 上传成功后收起引导，恢复壁纸缩放、时钟和对话遮挡状态。 */
+    ShowWallpaperTheme();
     lv_obj_invalidate(wallpaper_image_);
     ESP_LOGI(TAG, "壁纸热刷新完成");
 }
 
+void DafeiyuDisplay::UpdateWallpaperHint() {
+    if (wallpaper_hint_ == nullptr) {
+        wallpaper_hint_ = lv_label_create(wallpaper_image_);
+        auto theme = static_cast<LvglTheme*>(GetTheme());
+        auto tf = theme != nullptr ? theme->text_font() : nullptr;
+        const lv_font_t* font = tf != nullptr ? SafeFont(tf->font(), "壁纸上传提示") : nullptr;
+        lv_obj_set_style_text_font(wallpaper_hint_,
+                                   font != nullptr ? font : &font_noto_sans_basic_20_4, 0);
+        lv_obj_set_style_text_color(wallpaper_hint_, lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_text_align(wallpaper_hint_, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_text_line_space(wallpaper_hint_, 8, 0);
+        lv_obj_set_width(wallpaper_hint_, LV_HOR_RES - 32);
+        lv_label_set_long_mode(wallpaper_hint_, LV_LABEL_LONG_WRAP);
+    }
+    const std::string ip = WifiManager::GetInstance().GetIpAddress();
+    char text[128];
+    snprintf(text, sizeof(text), "请登录控制后台\nIP %s\n上传壁纸",
+             ip.empty() || ip == "0.0.0.0" ? "192.168.X.X" : ip.c_str());
+    if (std::strcmp(lv_label_get_text(wallpaper_hint_), text) != 0) {
+        lv_label_set_text(wallpaper_hint_, text);
+    }
+    lv_obj_center(wallpaper_hint_);
+}
+
 void DafeiyuDisplay::ShowWallpaperTheme() {
     DisplayLockGuard lock(this);
+    MountStorage();
     if (theme_pet_ != nullptr) {
         lv_obj_add_flag(theme_pet_, LV_OBJ_FLAG_HIDDEN);
     }
-    if (wallpaper_image_ != nullptr && HasWallpaper()) {
-        RefreshWallpaper();   /* 进主题前确保拿到的是最新的图（递归锁，安全） */
+    if (wallpaper_buf_ == nullptr && HasWallpaper()) {
+        RefreshWallpaper();
+    }
+    if (wallpaper_image_ != nullptr && wallpaper_buf_ != nullptr) {
+        lv_obj_set_style_bg_opa(wallpaper_image_, LV_OPA_TRANSP, 0);
+        if (wallpaper_hint_ != nullptr) {
+            lv_obj_add_flag(wallpaper_hint_, LV_OBJ_FLAG_HIDDEN);
+        }
         /* 2026-11-14 竖屏铺满（cover）：壁纸固定 320x240，竖屏屏幕 240x320。
            等比放大到能盖满两边（scale = max(W/320, H/240)），再居中，
            超出部分让屏幕自己裁掉 —— 四条边都贴住，不留底色缝。
@@ -3552,21 +4309,42 @@ void DafeiyuDisplay::ShowWallpaperTheme() {
         const int sx = (LV_HOR_RES * 256) / kWallpaperW;
         const int sy = (LV_VER_RES * 256) / kWallpaperH;
         const int sc = (sx > sy) ? sx : sy;
-        const int w = (kWallpaperW * sc + 255) / 256;   /* 向上取整，避免差 1px 露底 */
+        const int w = (kWallpaperW * sc + 255) / 256; /* 向上取整，避免差 1px 露底 */
         const int h = (kWallpaperH * sc + 255) / 256;
         lv_image_set_scale(wallpaper_image_, (uint32_t)sc);
         lv_obj_set_size(wallpaper_image_, w, h);
         lv_obj_set_pos(wallpaper_image_, (LV_HOR_RES - w) / 2, (LV_VER_RES - h) / 2);
         lv_obj_remove_flag(wallpaper_image_, LV_OBJ_FLAG_HIDDEN);
+    } else if (wallpaper_image_ != nullptr) {
+        lv_image_set_scale(wallpaper_image_, 256);
+        lv_obj_set_size(wallpaper_image_, LV_HOR_RES, LV_VER_RES);
+        lv_obj_set_pos(wallpaper_image_, 0, 0);
+        lv_obj_set_style_bg_color(wallpaper_image_, lv_color_hex(0x101820), 0);
+        lv_obj_set_style_bg_opa(wallpaper_image_, LV_OPA_COVER, 0);
+        UpdateWallpaperHint();
+        lv_obj_remove_flag(wallpaper_hint_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(wallpaper_image_, LV_OBJ_FLAG_HIDDEN);
     }
     if (status_bar_ != nullptr) {
         lv_obj_move_foreground(status_bar_);
     }
-    /* 左上大时钟：显示 + 提层（首次显示强制刷一次分钟） */
+    /* 未上传时只显示引导，避免时钟盖住上传提示。 */
     if (wp_clock_ != nullptr) {
-        lv_obj_move_foreground(wp_clock_);
-        lv_obj_remove_flag(wp_clock_, LV_OBJ_FLAG_HIDDEN);
-        last_wp_min_ = 0xFFFF;   /* 强制 UpdateStatusBar 立刻重写时间 */
+        if (wallpaper_buf_ != nullptr) {
+            lv_obj_move_foreground(wp_clock_);
+            lv_obj_remove_flag(wp_clock_, LV_OBJ_FLAG_HIDDEN);
+            last_wp_min_ = 0xFFFF;
+        } else {
+            lv_obj_add_flag(wp_clock_, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    if (CharacterCovered()) {
+        if (wallpaper_image_ != nullptr) {
+            lv_obj_add_flag(wallpaper_image_, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (wp_clock_ != nullptr) {
+            lv_obj_add_flag(wp_clock_, LV_OBJ_FLAG_HIDDEN);
+        }
     }
     ESP_LOGI(TAG, "壁纸主题: 打开");
 }
@@ -3579,6 +4357,13 @@ void DafeiyuDisplay::CloseWallpaperTheme() {
     if (wallpaper_image_ != nullptr) {
         lv_obj_add_flag(wallpaper_image_, LV_OBJ_FLAG_HIDDEN);
     }
+    if (wallpaper_image_ != nullptr) {
+        lv_image_set_src(wallpaper_image_, nullptr);
+    }
+    lv_image_cache_drop(&wallpaper_dsc_);
+    heap_caps_free(wallpaper_buf_);
+    wallpaper_buf_ = nullptr;
+    wallpaper_dsc_ = {};
     /* 角色显隐交给引擎/tick 的既有逻辑恢复；时钟卡片由 want_clock 那段接管 */
     if (wp_clock_ != nullptr) {
         lv_obj_add_flag(wp_clock_, LV_OBJ_FLAG_HIDDEN);
@@ -3590,8 +4375,18 @@ void DafeiyuDisplay::ClockTick() {
     if (!clock_mode_visible_ || fclock_root_ == nullptr) {
         return;
     }
-    /* 唤醒对话中时钟视图被临时藏掉（SetWakeIndicator），跳过重绘省 CPU */
-    if (wake_state_ != 0) {
+    /* 唤醒对话中时钟视图被临时藏掉（SetWakeIndicator），跳过重绘省 CPU。
+       TTS/聆听全部落在这里 —— 天气时钟因此天然"一对话就停"，不用另做处理。 */
+    if (wake_state_ != 0 || previewing_ || mode_sel_active_) {
+        return;
+    }
+    /* 样式切换时重摆日期行 + 天气文字组（只做一次，别每帧调） */
+    if (fclock_date_style_ != fclock_style_) {
+        ApplyClockDateLayout();
+    }
+    /* 天气场景走独立分支：翻页四张卡一个都不能出现 */
+    if (fclock_style_ == kFcStyleWeather) {
+        WeatherClockTick();
         return;
     }
     const uint32_t now = lv_tick_get();
@@ -3686,6 +4481,578 @@ void DafeiyuDisplay::ClockTick() {
     }
 }
 
+/* ══════════════════════════════════════════════════════════════════════════
+   2026-11-16 天气时钟（时钟主题的第 5 档样式 kFcStyleWeather）
+   ──────────────────────────────────────────────────────────────────────────
+   背景：wx_scene 直接往 fclock_buf_（复用翻页时钟那块 240x240 PSRAM 缓冲）
+         写 RGB565，零额外内存；文字用 LVGL label 叠在 fclock_root_ 上。
+   布局（240x240 方屏）：
+     左上 日期 / 右上 季节
+     y=30 起 HH:MM（48 号）
+     y=132 天气现象
+     底部条：左 温度 28 号、右 体感+高低温两行、最右 AQI
+   行为：TTS/聆听时 ClockTick 在 wake_state_ 处提前 return → 本函数不被调用，
+        画面停在最后一帧，回待机继续跑动画。用户要的"对话时直接关掉"就是它。
+   ══════════════════════════════════════════════════════════════════════════ */
+
+static inline int WxRound(float v) { return (int)(v >= 0.0f ? v + 0.5f : v - 0.5f); }
+
+/* AQI 胶囊底色：原型 aqiInfo() 只给了 3 档（优/良/轻度污染），
+   但和风会返回中度/重度/严重污染，只留 3 档会把它们全部显示成红色误判，
+   所以按国标把后三档也补上（颜色从原型红一路压暗）。 */
+static inline uint32_t AqiBoxColor(int aqi) {
+    if (aqi <= 0)
+        return 0x5A6B7A; /* 未知 */
+    if (aqi <= 50)
+        return 0x22A06B; /* 优 */
+    if (aqi <= 100)
+        return 0xBA7517; /* 良 */
+    if (aqi <= 150)
+        return 0xA32D2D; /* 轻度污染 */
+    if (aqi <= 200)
+        return 0x7E1D1D; /* 中度污染 */
+    if (aqi <= 300)
+        return 0x6B1B4E; /* 重度污染 */
+    return 0x4A1230;     /* 严重污染 */
+}
+
+void DafeiyuDisplay::BuildWeatherLabels() {
+    if (wclock_built_ || fclock_root_ == nullptr) {
+        return;
+    }
+    wclock_built_ = true;
+
+    /* 中文一律用主题的全量字库（6845 字），别用 basic 那套（汉字数是 0） */
+    const lv_font_t* cn = nullptr;
+    auto theme = static_cast<LvglTheme*>(GetTheme());
+    if (theme != nullptr) {
+        auto tf = theme->text_font();
+        if (tf != nullptr) {
+            cn = SafeFont(tf->font(), "天气文字");
+        }
+    }
+    if (cn == nullptr) {
+        cn = &font_noto_sans_basic_20_4; /* 主题字体失效时的静态兜底（含汉字） */
+    }
+
+    /* ── 顶行左：时段代号（随时间/昼夜变 DAWN / DAY / DUSK / NIGHT）──
+       用纯拉丁：中文「清晨/黄昏」这类字在 1071 码点字库里不一定有，
+       缺字会直接渲染成方块。字距拉开当仪表盘标签用。 */
+    wx_tag_ = lv_label_create(fclock_root_);
+    lv_obj_set_style_text_font(wx_tag_, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(wx_tag_, lv_color_hex(0xEAF4FF), 0);
+    lv_obj_set_style_text_letter_space(wx_tag_, 2, 0);
+    lv_label_set_text(wx_tag_, "DAY");
+    lv_obj_align(wx_tag_, LV_ALIGN_TOP_LEFT, 12, 2);
+
+    /* ── 顶行右：WiFi 三格 + 电池（2026-11-17 用户要求：主题模式也要有）──
+       数据源与字幕状态的 UpdateStatusBar 完全一致：RSSI 分档、电量读板级接口。 */
+    for (int i = 0; i < 3; i++) {
+        const int h = 4 + i * 3; /* 4 / 7 / 10，底边对齐 y=15 */
+        wx_wifi_[i] = lv_obj_create(fclock_root_);
+        lv_obj_remove_style_all(wx_wifi_[i]);
+        lv_obj_set_size(wx_wifi_[i], 3, h);
+        lv_obj_align(wx_wifi_[i], LV_ALIGN_TOP_RIGHT, -47 + i * 5, 15 - h);
+        lv_obj_set_style_bg_color(wx_wifi_[i], lv_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_bg_opa(wx_wifi_[i], LV_OPA_20, 0);
+        lv_obj_set_style_radius(wx_wifi_[i], 1, 0);
+        lv_obj_remove_flag(wx_wifi_[i], LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_remove_flag(wx_wifi_[i], LV_OBJ_FLAG_SCROLLABLE);
+    }
+    wx_batt_frame_ = lv_obj_create(fclock_root_);
+    lv_obj_remove_style_all(wx_batt_frame_);
+    lv_obj_set_size(wx_batt_frame_, 22, 11);
+    lv_obj_align(wx_batt_frame_, LV_ALIGN_TOP_RIGHT, -12, 4);
+    lv_obj_set_style_border_width(wx_batt_frame_, 1, 0);
+    lv_obj_set_style_border_color(wx_batt_frame_, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_border_opa(wx_batt_frame_, LV_OPA_60, 0);
+    lv_obj_set_style_radius(wx_batt_frame_, 2, 0);
+    lv_obj_remove_flag(wx_batt_frame_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(wx_batt_frame_, LV_OBJ_FLAG_SCROLLABLE);
+
+    wx_batt_fill_ = lv_obj_create(wx_batt_frame_);
+    lv_obj_remove_style_all(wx_batt_fill_);
+    lv_obj_set_pos(wx_batt_fill_, 1, 1);
+    lv_obj_set_size(wx_batt_fill_, 16, 7);
+    lv_obj_set_style_bg_color(wx_batt_fill_, lv_color_hex(0x6BE36B), 0);
+    lv_obj_set_style_bg_opa(wx_batt_fill_, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(wx_batt_fill_, 1, 0);
+    lv_obj_remove_flag(wx_batt_fill_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(wx_batt_fill_, LV_OBJ_FLAG_SCROLLABLE);
+
+    wclock_time_ = lv_label_create(fclock_root_);
+    lv_obj_set_style_text_font(wclock_time_, &lv_font_montserrat_48, 0);
+    lv_obj_set_style_text_color(wclock_time_, lv_color_hex(0xFFFFFF), 0);
+    lv_label_set_text(wclock_time_, "--:--");
+    /* 时间与天气行按画布高度排布，字号不随方向拉伸。 */
+    lv_obj_align(wclock_time_, LV_ALIGN_TOP_MID, 0, 84 * s_fc.H / SCENE_HEIGHT);
+
+    /* 时间下方的扫描光带：4 秒扫过当前画布宽度，只更新对象位置。 */
+    wx_sweep_ = lv_obj_create(fclock_root_);
+    lv_obj_remove_style_all(wx_sweep_);
+    lv_obj_set_size(wx_sweep_, 40, 2);
+    lv_obj_set_pos(wx_sweep_, 20, 134 * s_fc.H / SCENE_HEIGHT);
+    lv_obj_set_style_bg_color(wx_sweep_, lv_color_hex(0xBFEFFF), 0);
+    lv_obj_set_style_bg_opa(wx_sweep_, LV_OPA_50, 0);
+    lv_obj_set_style_radius(wx_sweep_, 1, 0);
+    lv_obj_remove_flag(wx_sweep_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(wx_sweep_, LV_OBJ_FLAG_SCROLLABLE);
+
+    wclock_desc_ = lv_label_create(fclock_root_);
+    if (cn != nullptr)
+        lv_obj_set_style_text_font(wclock_desc_, cn, 0);
+    lv_obj_set_style_text_color(wclock_desc_, lv_color_hex(0xEAF4FF), 0);
+    lv_label_set_text(wclock_desc_, "");
+    /* 与背景图标共用画布中线，长天气名称限制在右半屏。 */
+    lv_obj_set_width(wclock_desc_, s_fc.W / 2 - 12);
+    lv_label_set_long_mode(wclock_desc_, LV_LABEL_LONG_DOT);
+    lv_obj_align(wclock_desc_, LV_ALIGN_TOP_LEFT, s_fc.W / 2 - 4, 138 * s_fc.H / SCENE_HEIGHT);
+
+    wclock_temp_ = lv_label_create(fclock_root_);
+    lv_obj_set_style_text_font(wclock_temp_, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_color(wclock_temp_, lv_color_hex(0xFFFFFF), 0);
+    lv_label_set_text(wclock_temp_, "--°");
+    lv_obj_align(wclock_temp_, LV_ALIGN_TOP_LEFT, 14, s_fc.H - 58);
+
+    /* 体感：原型放在温度右边同一行，这里只留单行（高低温改由下面的温度条表达） */
+    wclock_sub_ = lv_label_create(fclock_root_);
+    if (cn != nullptr)
+        lv_obj_set_style_text_font(wclock_sub_, cn, 0);
+    lv_obj_set_style_text_color(wclock_sub_, lv_color_hex(0xC8DCF0), 0);
+    lv_label_set_text(wclock_sub_, "");
+    if (s_fc.W > SCENE_WIDTH) {
+        lv_obj_align(wclock_sub_, LV_ALIGN_TOP_RIGHT, -12, s_fc.H - 58);
+    } else {
+        lv_obj_align(wclock_sub_, LV_ALIGN_TOP_LEFT, 74, s_fc.H - 58);
+    }
+
+    /* AQI 彩色胶囊（2026-11-17 第 1 步对齐原型）：
+       原型是 50x18 圆角 6 的色块，颜色按等级（优绿 #22a06b / 良黄 #BA7517 /
+       污染红 #A32D2D…），白字写 "AQI 良"。这里用「容器 + 子 label」实现，
+       宽度用 LV_SIZE_CONTENT 自适应中文类别（"轻度污染"比 "优" 宽得多）。 */
+    wclock_aqi_box_ = lv_obj_create(fclock_root_);
+    lv_obj_remove_style_all(wclock_aqi_box_);
+    /* 2026-11-17 修正：原来照原型做成 18 高，但 20 号中文字行高 26，
+       「中度污染」这类四字类别的字上半截被容器裁掉（用户反馈「字被挡住」）。
+       改成和季节胶囊一致的 26 高，圆角同步放大到 8。 */
+    lv_obj_set_size(wclock_aqi_box_, LV_SIZE_CONTENT, 26);
+    lv_obj_set_style_radius(wclock_aqi_box_, 8, 0);
+    lv_obj_set_style_bg_opa(wclock_aqi_box_, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(wclock_aqi_box_, lv_color_hex(0x5A6B7A), 0);
+    lv_obj_set_style_pad_hor(wclock_aqi_box_, 7, 0);
+    lv_obj_set_style_pad_ver(wclock_aqi_box_, 0, 0);
+    lv_obj_remove_flag(wclock_aqi_box_, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(wclock_aqi_box_, LV_OBJ_FLAG_CLICKABLE);
+    /* 2026-11-17：原来在右下角 (186)，宽度一长就把「体感」压住。
+       挪到右上、季节胶囊正下方（22+26=48，空 4px 起），底边 78，
+       距上方时间大字（y=84）还有 6px。 */
+    lv_obj_align(wclock_aqi_box_, LV_ALIGN_TOP_RIGHT, -12, 52);
+
+    wclock_aqi_ = lv_label_create(wclock_aqi_box_);
+    if (cn != nullptr)
+        lv_obj_set_style_text_font(wclock_aqi_, cn, 0);
+    lv_obj_set_style_text_color(wclock_aqi_, lv_color_hex(0xFFFFFF), 0);
+    lv_label_set_text(wclock_aqi_, "--");
+    lv_obj_center(wclock_aqi_);
+
+    /* 日期下面一行农历（用户要求）：短串「十月初九」/「闰六月初一」，
+       比日期淡一档；表在 wx_lunar.c，超出 2023-2050 时留空不显示。 */
+    wx_lunar_ = lv_label_create(fclock_root_);
+    if (cn != nullptr)
+        lv_obj_set_style_text_font(wx_lunar_, cn, 0);
+    lv_obj_set_style_text_color(wx_lunar_, lv_color_hex(0xB9C8D8), 0);
+    lv_label_set_text(wx_lunar_, "");
+    lv_obj_align(wx_lunar_, LV_ALIGN_TOP_LEFT, 12, 50);
+
+    /* 季节胶囊：原型是 (W-46,11) 32x20 圆角 7 半透明白底，
+       字库只有 20 号汉字，胶囊放大到 34x26 才装得下「春」。 */
+    wx_season_box_ = lv_obj_create(fclock_root_);
+    lv_obj_remove_style_all(wx_season_box_);
+    lv_obj_set_size(wx_season_box_, 34, 26);
+    /* 2026-11-17：跟日期一起下移 8px，避开顶行 DAY 标签 */
+    lv_obj_align(wx_season_box_, LV_ALIGN_TOP_RIGHT, -12, 22);
+    lv_obj_set_style_radius(wx_season_box_, 8, 0);
+    lv_obj_set_style_bg_color(wx_season_box_, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_bg_opa(wx_season_box_, LV_OPA_20, 0);
+    lv_obj_remove_flag(wx_season_box_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(wx_season_box_, LV_OBJ_FLAG_SCROLLABLE);
+
+    wclock_season_ = lv_label_create(wx_season_box_);
+    if (cn != nullptr)
+        lv_obj_set_style_text_font(wclock_season_, cn, 0);
+    lv_obj_set_style_text_color(wclock_season_, lv_color_hex(0xFFFFFF), 0);
+    lv_label_set_text(wclock_season_, "");
+    lv_obj_center(wclock_season_);
+
+    /* ── 今日温度条（原型 y=224，低温左 / 高温右 / 中间渐变条 + 当前温度白点）──
+       本板没有渐变填充的轻量画法，用「轨道 + 已填充段 + 白点」三个对象近似，
+       填充段统一用主题青，位置按 (temp-min)/(max-min) 算。 */
+    wx_rng_min_ = lv_label_create(fclock_root_);
+    lv_obj_set_style_text_font(wx_rng_min_, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(wx_rng_min_, lv_color_hex(0xC8DCF0), 0);
+    lv_label_set_text(wx_rng_min_, "--°");
+    lv_obj_align(wx_rng_min_, LV_ALIGN_TOP_LEFT, 12, s_fc.H - 26);
+
+    wx_rng_track_ = lv_obj_create(fclock_root_);
+    lv_obj_remove_style_all(wx_rng_track_);
+    lv_obj_set_pos(wx_rng_track_, s_fc.W > SCENE_WIDTH ? 52 : 46, s_fc.H - 16);
+    lv_obj_set_size(wx_rng_track_, s_fc.W > SCENE_WIDTH ? s_fc.W - 104 : 92, 3);
+    lv_obj_set_style_radius(wx_rng_track_, 2, 0);
+    lv_obj_set_style_bg_color(wx_rng_track_, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_bg_opa(wx_rng_track_, LV_OPA_20, 0);
+    lv_obj_remove_flag(wx_rng_track_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(wx_rng_track_, LV_OBJ_FLAG_SCROLLABLE);
+
+    wx_rng_fill_ = lv_obj_create(wx_rng_track_);
+    lv_obj_remove_style_all(wx_rng_fill_);
+    lv_obj_set_pos(wx_rng_fill_, 0, 0);
+    lv_obj_set_size(wx_rng_fill_, 40, 3);
+    lv_obj_set_style_radius(wx_rng_fill_, 2, 0);
+    lv_obj_set_style_bg_color(wx_rng_fill_, lv_color_hex(0x2FE0FF), 0);
+    lv_obj_set_style_bg_opa(wx_rng_fill_, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(wx_rng_fill_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(wx_rng_fill_, LV_OBJ_FLAG_SCROLLABLE);
+
+    wx_rng_dot_ = lv_obj_create(fclock_root_);
+    lv_obj_remove_style_all(wx_rng_dot_);
+    lv_obj_set_size(wx_rng_dot_, 7, 7);
+    lv_obj_set_pos(wx_rng_dot_, 60, s_fc.H - 18);
+    lv_obj_set_style_radius(wx_rng_dot_, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(wx_rng_dot_, lv_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_bg_opa(wx_rng_dot_, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(wx_rng_dot_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(wx_rng_dot_, LV_OBJ_FLAG_SCROLLABLE);
+
+    wx_rng_max_ = lv_label_create(fclock_root_);
+    lv_obj_set_style_text_font(wx_rng_max_, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(wx_rng_max_, lv_color_hex(0xC8DCF0), 0);
+    lv_label_set_text(wx_rng_max_, "--°");
+    if (s_fc.W > SCENE_WIDTH) {
+        lv_obj_align(wx_rng_max_, LV_ALIGN_TOP_RIGHT, -12, s_fc.H - 26);
+    } else {
+        lv_obj_align(wx_rng_max_, LV_ALIGN_TOP_LEFT, 146, s_fc.H - 26);
+    }
+
+    /* 每次重建天气文字组时绑定本次画布，退出视图时一并解绑。 */
+    if (fclock_buf_ != nullptr) {
+        scene_init(fclock_buf_, s_fc.W, s_fc.H);
+    }
+    lv_obj_update_layout(fclock_root_);
+    ESP_LOGI(TAG, "天气时钟: label 组已建 %dx%d buf=%p", s_fc.W, s_fc.H, (void*)fclock_buf_);
+}
+
+void DafeiyuDisplay::ApplyClockDateLayout() {
+    fclock_date_style_ = fclock_style_;
+    const bool wx = (fclock_style_ == kFcStyleWeather);
+
+    if (fclock_date_ != nullptr) {
+        if (wx) {
+            /* 2026-11-17：顶行让给「时段代号 + WiFi/电池」，日期下移一行
+               （用户反馈与 DAY 标签贴太近，再下移 8px 到 22） */
+            lv_obj_align(fclock_date_, LV_ALIGN_TOP_LEFT, 12, 22);
+            lv_obj_set_style_text_align(fclock_date_, LV_TEXT_ALIGN_LEFT, 0);
+            lv_obj_set_style_text_color(fclock_date_, lv_color_hex(0xEAF4FF), 0);
+        } else {
+            lv_obj_align(fclock_date_, LV_ALIGN_TOP_MID, 0, s_fc.dateY);
+            lv_obj_set_style_text_align(fclock_date_, LV_TEXT_ALIGN_CENTER, 0);
+            /* 切回翻页样式要把颜色还给当前配色（天气分支改过它） */
+            const FcStyle& st = kFcStyles[s_fcStyleIdx];
+            lv_obj_set_style_text_color(fclock_date_, lv_color_hex(st.dateCol), 0);
+            /* 天气分支不维护翻页数字状态，强制下一帧整屏重绘，别留旧时间 */
+            fclock_last_min_ = 0xFFFF;
+            for (int i = 0; i < 4; i++) {
+                fclock_anim_start_[i] = 0;
+            }
+        }
+    }
+
+    lv_obj_t* group[] = {wclock_time_, wclock_desc_,   wclock_temp_,  wclock_sub_, wclock_aqi_box_,
+                         wclock_aqi_,  wclock_season_, wx_tag_,       wx_sweep_,   wx_season_box_,
+                         wx_lunar_,    wx_rng_min_,    wx_rng_track_, wx_rng_dot_, wx_rng_max_};
+    for (size_t i = 0; i < sizeof(group) / sizeof(group[0]); i++) {
+        if (group[i] == nullptr) {
+            continue;
+        }
+        if (wx) {
+            lv_obj_remove_flag(group[i], LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(group[i], LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+}
+
+/* ── 2026-11-17 时段联动配色 ───────────────────────────────────────────
+   背景本来就是「季节(4) × 昼夜(4) 」两层色板叠出来的（wx_scene 的 PAL 表），
+   但文字一直固定白色 —— 白天晴天背景接近 #D6F2E6，白字几乎糊成一团。
+   这里按"背景深浅"切两套文字色，判据与 wx_scene 的 dark 完全一致：
+   非白天、或雨/雷 → 深底浅字；白天晴/多云 → 亮底深字。 */
+void DafeiyuDisplay::ApplyWeatherPalette(bool dark) {
+    if (wx_dark_ == (int8_t)dark) {
+        return; /* 一天只变 4 次，别每帧刷样式 */
+    }
+    wx_dark_ = (int8_t)dark;
+    const uint32_t main_c = dark ? 0xF4F8FF : 0x102030;
+    const uint32_t dim_c = dark ? 0xCBD9E8 : 0x2C4055;
+
+    lv_obj_t* strong[] = {wclock_time_, wclock_temp_, wclock_season_};
+    for (size_t i = 0; i < sizeof(strong) / sizeof(strong[0]); i++) {
+        if (strong[i] != nullptr) {
+            lv_obj_set_style_text_color(strong[i], lv_color_hex(main_c), 0);
+        }
+    }
+    lv_obj_t* weak[] = {wclock_desc_, wclock_sub_, wx_tag_, fclock_date_, wx_rng_min_, wx_rng_max_};
+    for (size_t i = 0; i < sizeof(weak) / sizeof(weak[0]); i++) {
+        if (weak[i] != nullptr) {
+            lv_obj_set_style_text_color(weak[i], lv_color_hex(dim_c), 0);
+        }
+    }
+    /* 季节胶囊 / 温度条：原型里都是「白底 + 低透明」，两头跟着配色微调 */
+    if (wx_season_box_ != nullptr) {
+        lv_obj_set_style_bg_color(wx_season_box_, lv_color_hex(dark ? 0xFFFFFF : 0xFFFFFF), 0);
+        lv_obj_set_style_bg_opa(wx_season_box_, dark ? LV_OPA_20 : LV_OPA_50, 0);
+    }
+    if (wx_rng_track_ != nullptr) {
+        lv_obj_set_style_bg_color(wx_rng_track_, lv_color_hex(dark ? 0xFFFFFF : 0x1E2A38), 0);
+        lv_obj_set_style_bg_opa(wx_rng_track_, dark ? LV_OPA_20 : LV_OPA_30, 0);
+    }
+    if (wx_rng_fill_ != nullptr) {
+        lv_obj_set_style_bg_color(wx_rng_fill_, lv_color_hex(dark ? 0x2FE0FF : 0x1E6FA0), 0);
+    }
+    if (wx_rng_dot_ != nullptr) {
+        lv_obj_set_style_bg_color(wx_rng_dot_, lv_color_hex(dark ? 0xFFFFFF : 0x102030), 0);
+    }
+    /* 顶行图标跟着一起翻色：细白条在白底上等于没有 */
+    for (int i = 0; i < 3; i++) {
+        if (wx_wifi_[i] != nullptr) {
+            lv_obj_set_style_bg_color(wx_wifi_[i], lv_color_hex(main_c), 0);
+        }
+    }
+    if (wx_batt_frame_ != nullptr) {
+        lv_obj_set_style_border_color(wx_batt_frame_, lv_color_hex(main_c), 0);
+    }
+    if (wx_sweep_ != nullptr) {
+        lv_obj_set_style_bg_color(wx_sweep_, lv_color_hex(dark ? 0xBFEFFF : 0x1E6FA0), 0);
+    }
+    ESP_LOGI(TAG, "天气页配色: %s", dark ? "深底浅字" : "亮底深字");
+}
+
+/* ── 2026-11-17 天气页状态条：WiFi 三格 + 电量 ────────────────────────
+   数据源与字幕模式的 UpdateStatusBar 一致（RSSI 分档 / 板级电量接口），
+   3 秒节流 —— 电量与信号不需要 11fps。 */
+void DafeiyuDisplay::UpdateWeatherStatus() {
+    if (wx_wifi_[0] == nullptr) {
+        return;
+    }
+    const uint32_t now = lv_tick_get();
+    if (wx_status_ms_ != 0 && (uint32_t)(now - wx_status_ms_) < 3000) {
+        return;
+    }
+    wx_status_ms_ = now;
+
+    int level = 0;
+    bool charging = false, discharging = false;
+    if (wx_batt_fill_ != nullptr &&
+        Board::GetInstance().GetBatteryLevel(level, charging, discharging)) {
+        if (level < 0)
+            level = 0;
+        if (level > 100)
+            level = 100;
+        int w = 16 * level / 100;
+        if (w < 2)
+            w = 2;
+        lv_obj_set_width(wx_batt_fill_, w);
+        uint32_t col = 0x6BE36B; /* 正常：绿 */
+        if (charging) {
+            col = 0x5AA9FF; /* 充电：蓝 */
+        } else if (level <= 20) {
+            col = 0xFF6B6B; /* 低电：红 */
+        }
+        lv_obj_set_style_bg_color(wx_batt_fill_, lv_color_hex(col), 0);
+    }
+
+    int lit = 0;
+    bool connected = false;
+    wifi_ap_record_t ap;
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+        connected = true;
+        if (ap.rssi >= -55) {
+            lit = 3;
+        } else if (ap.rssi >= -70) {
+            lit = 2;
+        } else if (ap.rssi >= -85) {
+            lit = 1;
+        }
+    }
+    const uint32_t bar_col = connected ? (wx_dark_ == 1 ? 0xFFFFFF : 0x102030) : 0xFF6B6B;
+    for (int i = 0; i < 3; i++) {
+        if (wx_wifi_[i] == nullptr) {
+            continue;
+        }
+        lv_obj_set_style_bg_opa(wx_wifi_[i], i < lit ? LV_OPA_COVER : LV_OPA_20, 0);
+        lv_obj_set_style_bg_color(wx_wifi_[i], lv_color_hex(bar_col), 0);
+    }
+}
+
+void DafeiyuDisplay::WeatherClockTick() {
+    if (fclock_buf_ == nullptr || fclock_canvas_ == nullptr) {
+        return;
+    }
+    BuildWeatherLabels();
+    if (!wclock_built_) {
+        return;
+    }
+    if (fclock_date_style_ != fclock_style_) {
+        ApplyClockDateLayout(); /* 首帧：日期行改左对齐 + 文字组放出来 */
+    }
+
+    /* 背景 90ms 一帧（≈11fps），横屏 320x240 每帧 150KB。 */
+    const uint32_t now = lv_tick_get();
+    if (wclock_last_draw_ms_ != 0 && (uint32_t)(now - wclock_last_draw_ms_) < 90) {
+        return;
+    }
+    wclock_last_draw_ms_ = now;
+    wclock_tick_ms_ += 90;
+
+    time_t nowt = time(NULL);
+    struct tm* ti = localtime(&nowt);
+    const bool synced = (ti != nullptr && ti->tm_year >= 2025 - 1900);
+
+    weather_data_t wd;
+    weather_get(&wd);
+
+    /* ── 2026-11-17 时段 / 天气联动 ───────────────────────────────────
+       ① 文字配色：白天亮底用深蓝黑，夜里/雨雷/晨昏用冷白（判据与 wx_scene 一致）；
+       ② 顶行左侧时段代号 DAWN/DAY/DUSK/NIGHT；
+       ③ 时间下方扫描光带（位置动画，纯对象坐标，不重绘背景像素）；
+       ④ WiFi/电池 3 秒刷新一次。 */
+    const day_phase_t ph = weather_day_phase((int64_t)nowt);
+    /* 2026-11-17 文字配色必须跟「背景实际渲染的明暗」走，不能用真实时间算：
+       预览接口强制 sun=100 时背景是白天，但真实时刻可能在夜里，
+       那样会挑成白字压在亮底上 —— 冬天白雪山直接看不清。
+       scene_dark_text() 用的是和 scene_render_bg 完全一致的判据（含覆盖）。 */
+    const bool dark_bg = scene_dark_text();
+    ApplyWeatherPalette(dark_bg);
+
+    if (wx_tag_ != nullptr) {
+        static const char* kTag[4] = {"DAWN", "DAY", "DUSK", "NIGHT"};
+        const char* tag = kTag[(int)ph];
+        const char* cur = lv_label_get_text(wx_tag_);
+        if (cur == nullptr || std::strcmp(cur, tag) != 0) {
+            lv_label_set_text(wx_tag_, tag);
+        }
+    }
+
+    if (wx_sweep_ != nullptr) {
+        const uint32_t span = 4000; /* 一轮 4 秒 */
+        const uint32_t p = wclock_tick_ms_ % span;
+        const int travel = s_fc.W - 32 - 40;
+        lv_obj_set_pos(wx_sweep_, 16 + (int)((uint64_t)p * travel / span),
+                       134 * s_fc.H / SCENE_HEIGHT);
+        /* 两端淡、中段亮：给静止画面一点"活着"的呼吸感 */
+        const uint32_t age = (p < span / 2) ? p : (span - p);
+        lv_obj_set_style_bg_opa(wx_sweep_, (lv_opa_t)(24 + age * 120 / (span / 2)), 0);
+    }
+
+    UpdateWeatherStatus();
+
+    /* 文本只在「分钟变了 / 数据更新了 / AQI 变了」时重排，别每帧 snprintf */
+    const uint16_t mn = synced ? (uint16_t)ti->tm_min : 0xFFFE;
+    if (mn != wclock_last_min_ || wd.updated_at != wclock_last_update_ ||
+        wd.aqi != wclock_last_aqi_) {
+        wclock_last_min_ = mn;
+        wclock_last_update_ = wd.updated_at;
+        wclock_last_aqi_ = wd.aqi;
+
+        char buf[64];
+        static const char* kWk[7] = {"周日", "周一", "周二", "周三", "周四", "周五", "周六"};
+
+        if (synced) {
+            snprintf(buf, sizeof(buf), "%02d:%02d", ti->tm_hour, ti->tm_min);
+        } else {
+            snprintf(buf, sizeof(buf), "--:--");
+        }
+        lv_label_set_text(wclock_time_, buf);
+
+        if (synced) {
+            snprintf(buf, sizeof(buf), "%d月%d日 %s", ti->tm_mon + 1, ti->tm_mday,
+                     kWk[ti->tm_wday]);
+        } else {
+            snprintf(buf, sizeof(buf), "--月--日");
+        }
+        if (fclock_date_ != nullptr) {
+            lv_label_set_text(fclock_date_, buf);
+        }
+
+        /* 农历（日期下一行）：超出年份表范围时清空，不留上一年的旧值 */
+        if (wx_lunar_ != nullptr) {
+            if (synced && wx_lunar_text(nowt, buf, sizeof(buf))) {
+                lv_label_set_text(wx_lunar_, buf);
+            } else {
+                lv_label_set_text(wx_lunar_, "");
+            }
+        }
+
+        snprintf(buf, sizeof(buf), "%d°", WxRound(wd.temp));
+        lv_label_set_text(wclock_temp_, buf);
+
+        lv_label_set_text(wclock_desc_, wd.text);
+
+        /* 原型布局：体感只占一行（今日高低温改由下面的温度条承担） */
+        snprintf(buf, sizeof(buf), "体感%d°", WxRound(wd.feels_like));
+        lv_label_set_text(wclock_sub_, buf);
+
+        /* 白点跟随实际轨道宽度，横屏温度条铺开到两端温度之间。 */
+        const int track_w = lv_obj_get_width(wx_rng_track_);
+        const float span = wd.temp_max - wd.temp_min;
+        float f = (span > 0.5f) ? (wd.temp - wd.temp_min) / span : 0.5f;
+        if (f < 0.0f)
+            f = 0.0f;
+        if (f > 1.0f)
+            f = 1.0f;
+        const int wpx = (int)(f * track_w);
+        if (wx_rng_fill_ != nullptr) {
+            lv_obj_set_width(wx_rng_fill_, wpx < 2 ? 2 : wpx);
+        }
+        if (wx_rng_dot_ != nullptr) {
+            lv_obj_set_pos(wx_rng_dot_, lv_obj_get_x(wx_rng_track_) + wpx - 3,
+                           lv_obj_get_y(wx_rng_track_) - 2);
+        }
+        if (wx_rng_min_ != nullptr) {
+            snprintf(buf, sizeof(buf), "%d°", WxRound(wd.temp_min));
+            lv_label_set_text(wx_rng_min_, buf);
+        }
+        if (wx_rng_max_ != nullptr) {
+            snprintf(buf, sizeof(buf), "%d°", WxRound(wd.temp_max));
+            lv_label_set_text(wx_rng_max_, buf);
+        }
+
+        /* 2026-11-17 对齐原型：胶囊里只写 "AQI 类别"（原型的 50px 胶囊也放不下数值），
+           底色按等级变色。类别为空说明只有数值，退化成 "AQI 59"。 */
+        /* 2026-11-17：胶囊左移不再占右下角，但为了不和「日期下方农历」抢宽度，
+           文字去掉 "AQI " 前缀，只留类别（胶囊本身就是彩色等级标识）。 */
+        if (wd.aqi > 0 && wd.aqi_category[0] != '\0') {
+            snprintf(buf, sizeof(buf), "%.12s", wd.aqi_category);
+        } else if (wd.aqi > 0) {
+            snprintf(buf, sizeof(buf), "AQI %d", wd.aqi);
+        } else {
+            snprintf(buf, sizeof(buf), "AQI --");
+        }
+        lv_label_set_text(wclock_aqi_, buf);
+        if (wclock_aqi_box_ != nullptr) {
+            lv_obj_set_style_bg_color(wclock_aqi_box_, lv_color_hex(AqiBoxColor(wd.aqi)), 0);
+        }
+
+        /* 2026-11-17 用户要求：季节按农历节气算（立春/立夏/立秋/立冬分界），
+           不再用公历 3-5 月当春天。未对时的时候函数内部自己退回月份近似。 */
+        static const char* kSea[4] = {"春", "夏", "秋", "冬"};
+        season_t sea = weather_season_ts((int64_t)nowt);
+        lv_label_set_text(wclock_season_, kSea[(int)sea]);
+    }
+
+    scene_render_bg(wclock_tick_ms_);
+    lv_obj_invalidate(fclock_canvas_);
+}
+
 void DafeiyuDisplay::SetSongTitle(const char* title) {
     if (title == nullptr || title[0] == '\0') {
         return;
@@ -3703,13 +5070,14 @@ void DafeiyuDisplay::SetSongTitle(const char* title) {
     auto theme = static_cast<LvglTheme*>(GetTheme());
     if (theme != nullptr) {
         auto tf = theme->text_font();
-        if (tf != nullptr && tf->font() != nullptr) {
-            lv_obj_set_style_text_font(song_label_, tf->font(), 0);
-        }
+        const lv_font_t* f = (tf != nullptr) ? SafeFont(tf->font(), "歌名") : nullptr;
+        lv_obj_set_style_text_font(song_label_, f != nullptr ? f : &font_noto_sans_basic_20_4, 0);
     }
     lv_label_set_text(song_label_, buf);
-    lv_obj_remove_flag(song_label_, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_move_foreground(song_label_);
+    if (!previewing_) {
+        lv_obj_remove_flag(song_label_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(song_label_);
+    }
     song_until_ms_ = lv_tick_get() + 20000;   // 20 秒后由 tick 收走
     music_playing_ = true;   /* 2026-11-06 报歌名即视为开始放音乐（频谱依据） */
     ApplyRefrPeriod();       /* 放歌降帧生效（音乐解码优先） */
@@ -3772,8 +5140,15 @@ void DafeiyuDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
 
     previewing_ = show;
     if (show) {
-        // 拍了张照：接下来服务端的描述里如果有食物，就拿去喂她
-        // （养成玩法 PetGame 已删除，拍照喂食逻辑一并去掉）
+        pet_theme_show(0);
+        /* 天气挂在 top layer，光把 screen 内的预览提到前面遮不住它。 */
+        lv_obj_t* covered[] = {fclock_root_, wallpaper_image_, wp_clock_,      wake_overlay_,
+                               spec_root_,   song_label_,      subtitle_label_};
+        for (auto* obj : covered) {
+            if (obj != nullptr) {
+                lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
     }
     /* 2026-11-11 小车模式：脸在 lv_layer_top()，永远盖在 screen 里的预览图之上，
        所以拍照期间把表情整层藏起来，让刚拍的画面全屏显示；
@@ -3785,7 +5160,7 @@ void DafeiyuDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
             ESP_LOGI(TAG, "拍照：隐藏表情，全屏显示预览");
         } else if (!show && car_preview_hide_face_) {
             car_preview_hide_face_ = false;
-            car_face_->ShowClock(car_status_last_ <= 0);
+            car_face_->ShowClock(!car_face_only_ && car_status_last_ <= 0);
             car_face_->SetActive(true);
             ESP_LOGI(TAG, "预览结束：恢复表情");
         }
@@ -3839,6 +5214,20 @@ void DafeiyuDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
             }
         }
     }
+    if (!show && !car_mode_ && ui_mode_ == kUiTheme) {
+        if (wake_state_ != 0 && wake_overlay_ != nullptr) {
+            lv_obj_remove_flag(wake_overlay_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_move_foreground(wake_overlay_);
+        } else if (boot_finished_) {
+            if (ext_theme_ == kThemeClockExt && fclock_root_ != nullptr) {
+                lv_obj_remove_flag(fclock_root_, LV_OBJ_FLAG_HIDDEN);
+            } else if (ext_theme_ == kThemeWallpaperExt) {
+                ShowWallpaperTheme();
+            } else if (theme_ready_) {
+                pet_theme_show(1);
+            }
+        }
+    }
     // 拍照时角色和时钟让位，拍完恢复
     if (pet_image_ != nullptr) {
         /* ⚠️ 2026-11-01 关键修复：这里原本在 show=false 时会把 pet_image_ 重新显示出来，
@@ -3848,13 +5237,10 @@ void DafeiyuDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
            主题角色之上，表现为用户实测的「只到裙子没漏出脚」（怎么调上下位置都没用，
            因为根本不是位置问题，是被整块盖住了）。
            主题接管后必须让它永久隐藏。 */
-        if (show || theme_ready_ || ui_mode_ == kUiSubtitle) {
-            lv_obj_add_flag(pet_image_, LV_OBJ_FLAG_HIDDEN);
-        } else {
-            lv_obj_remove_flag(pet_image_, LV_OBJ_FLAG_HIDDEN);
-        }
+        ApplyPetImageVisibility();
     }
     SetClockVisible(!show && base_ == Clip::kIdle);
+    UpdateAudioConsumers();
 }
 
 void DafeiyuDisplay::ScheduleNextMicro() {
@@ -3947,6 +5333,14 @@ bool DafeiyuDisplay::PlayClipByName(const char* name) {
 
 void DafeiyuDisplay::ApplyMotionTransform() {
     if (pet_image_ == nullptr || current_ == Clip::kNone) {
+        return;
+    }
+    /* 2026-11-20 用户铁律：这一层看不见就别算、也别改属性。
+       本函数作用对象是 pet_image_（老立绘），它在这几种情况下恒隐藏：
+       主题接管 / 字幕模式 / 小车眼睛 / 被唤醒黑层盖住。
+       以前无脑每 tick 算 4 组 sinf + 改 scale/rotate/pos —— 改属性会标脏，
+       于是 LVGL 还要为一块看不见的区域做重绘计算。 */
+    if (!LegacyPetActive() || CharacterCovered()) {
         return;
     }
     // Clip 枚举在类里不可外部访问，所以这组映射只能写在成员函数内
@@ -4112,13 +5506,20 @@ void DafeiyuDisplay::FitImageObject(lv_coord_t w, lv_coord_t h) {
 void DafeiyuDisplay::ApplyLayout(bool /*info_mode*/) {
     // 之前有「桌面模式 / 信息模式」两套摆位，实测那是在跟屏幕不够宽较劲：
     // 素材 210x240 占满屏，两套模式都挤。现在统一成一刀切的分区布局
-    //（左 158px 信息层 + 右 150px 角色），所以这里不再按模式改 Klein Arrange。
+    // （左 158px 信息层 + 右 150px 角色），所以这里不再按模式改 Klein Arrange。
     // 参数留着是为了不动调用方和存档结构。
 }
 
 void DafeiyuDisplay::StopGifLocked() {
+    if (pet_image_ != nullptr) {
+        lv_obj_add_flag(pet_image_, LV_OBJ_FLAG_HIDDEN);
+        lv_image_set_src(pet_image_, nullptr);
+    }
     if (gif_) {
         gif_->Stop();
+        if (gif_->image_dsc() != nullptr) {
+            lv_image_cache_drop(gif_->image_dsc());
+        }
         gif_.reset();
     }
 }
@@ -4130,6 +5531,32 @@ bool DafeiyuDisplay::PlayLocked(Clip clip) {
     }
     // 同一个循环片段正在播就不重开，避免状态刷新把动画打断
     if (clip == current_ && IsLoopClip(clip) && gif_ && gif_->IsPlaying()) {
+        return true;
+    }
+
+    /* ── 2026-11-19 对话期间不装载 ──────────────────────────────────────
+       装载的代价：StopGifLocked() 释放旧的 320x240 ARGB8888 画布（≈300KB
+       PSRAM），再 make_unique<LvglGif> 重新分配 300KB + 解首帧。而一轮对话
+       会切 3~4 个片段（wait → think → speak → wait），全程被唤醒黑层盖着，
+       一次都看不见 —— 实测日志里 load=3~13ms 出现 3~4 次/轮，300KB 还反复
+       churn 制造 PSRAM 碎片。
+       这里只记状态、不装载；黑层收起后由 OnTick 用 requested_ 补装一次。
+       ⚠️ 画布已释放，必须把 pet_image_ 的 src 清掉，否则下一帧渲染会读
+          已 free 的 PSRAM（画面花屏甚至崩）。
+
+       ※ 2026-11-20 用户铁律：判据从「被黑层盖住」扩到「角色图层根本看不见」。
+         主题引擎接管（theme_ready_）和字幕模式（kUiSubtitle）下 pet_image_
+         本来就是常隐的，以前这里照样反复 free/alloc 300KB 画布 + 解首帧，
+         全程一帧都显示不出来 —— 纯属给 PSRAM 制造碎片。 */
+    if (CharacterCovered() || !LegacyPetActive()) {
+        StopGifLocked();
+        /* 画布已释放：必须藏起来。否则 LVGL 下一帧还按旧 dsc 去读已 free
+           的 PSRAM —— 花屏甚至崩。等补装时设好新 src 再放出。 */
+        ApplyPetImageVisibility();
+        current_ = clip;
+        clip_start_ms_ = lv_tick_get();
+        gif_load_deferred_ = true;
+        ESP_LOGI(TAG, "clip -> %s（被全屏层盖住，推迟装载）", name);
         return true;
     }
 
@@ -4147,10 +5574,16 @@ bool DafeiyuDisplay::PlayLocked(Clip clip) {
     }
 
     StopGifLocked();
+    /* 旧画布已释放：设好新 src 之前先藏着（失败路径就一直藏着），
+       绝不能让 LVGL 拿旧 dsc 去读已 free 的 PSRAM。 */
+    if (pet_image_ != nullptr) {
+        lv_obj_add_flag(pet_image_, LV_OBJ_FLAG_HIDDEN);
+    }
 
     if (!image->IsGif()) {
         lv_image_set_src(pet_image_, image->image_dsc());
         FitImageObject(image->image_dsc()->header.w, image->image_dsc()->header.h);
+        ApplyPetImageVisibility(); /* 主题接管/字幕/黑层下不得放出 */
         current_ = clip;
         clip_start_ms_ = lv_tick_get();
         ESP_LOGI(TAG, "clip -> %s (static)", name);
@@ -4175,6 +5608,7 @@ bool DafeiyuDisplay::PlayLocked(Clip clip) {
     gif_ = std::move(controller);
     FitImageObject(gif_->width(), gif_->height());
     lv_image_set_src(pet_image_, gif_->image_dsc());
+    ApplyPetImageVisibility(); /* 新 src 就绪，按规则决定是否放出 */
     // 说话（TTS 播放）时把动画降到一半帧率：解码 + 渲染的 CPU 让给音频，
     // 播放卡顿主要就是这段抢 CPU 抢出来的
     gif_->SetFrameSkip(clip == Clip::kSpeak ? 1 : 0);
@@ -4211,7 +5645,7 @@ void DafeiyuDisplay::PlayOnce(Clip clip) {
 
 /* 呼吸球画布尺寸（必须与 SetupUI 里申请缓冲用的尺寸一致） */
 #define ORB_W 180
-#define ORB_H 180
+#define WAKE_ORB_H 180
 
 /* 大眼睛唤醒动画的区域尺寸（挂在 240x320 竖屏的唤醒层上，故按横屏 320x240） */
 #define EYE_AREA_W 300
@@ -4326,14 +5760,14 @@ void DafeiyuDisplay::RenderWakeOrb(uint32_t ms, int st) {
     const float c2p = cosf(t * ws * 1.27f),  s2p = sinf(t * ws * 1.27f);
     const float c3p = cosf(t * ws * 0.63f),  s3p = sinf(t * ws * 0.63f);
 
-    const float cx = ORB_W / 2.0f, cy = ORB_H / 2.0f;
+    const float cx = ORB_W / 2.0f, cy = WAKE_ORB_H / 2.0f;
     const float glowMax = R * 2.6f;
     const float glowMax2 = glowMax * glowMax;
     const float hx = cx - R * 0.38f, hy = cy - R * 0.46f;   /* 高光中心 */
     const float hlR = R * 0.85f;
 
     uint8_t *buf = wake_canvas_buf_;
-    for (int y = 0; y < ORB_H; y++) {
+    for (int y = 0; y < WAKE_ORB_H; y++) {
         const float dy = (float)y - cy;
         const int row = y * ORB_W;
         for (int x = 0; x < ORB_W; x++) {
@@ -4416,7 +5850,8 @@ void DafeiyuDisplay::RenderWakeOrb(uint32_t ms, int st) {
                 const int bx = (int)(cx + ca * rr), by = (int)(cy + sa * rr);
                 for (int oy = 0; oy < 2; oy++) {
                     const int yy = by + oy;
-                    if (yy < 0 || yy >= ORB_H) continue;
+                    if (yy < 0 || yy >= WAKE_ORB_H)
+                        continue;
                     for (int ox = 0; ox < 2; ox++) {
                         const int xx = bx + ox;
                         if (xx < 0 || xx >= ORB_W) continue;
@@ -4438,7 +5873,7 @@ void DafeiyuDisplay::RenderWakeOrb(uint32_t ms, int st) {
                 const float ang = (float)i / 120.0f * 2.0f * M_PI;
                 const int xx = (int)(cx + cosf(ang) * rr);
                 const int yy = (int)(cy + sinf(ang) * rr);
-                if (xx >= 0 && xx < ORB_W && yy >= 0 && yy < ORB_H) {
+                if (xx >= 0 && xx < ORB_W && yy >= 0 && yy < WAKE_ORB_H) {
                     buf[yy * ORB_W + xx] = col;
                 }
             }
@@ -4691,6 +6126,20 @@ void DafeiyuDisplay::AnimateEyes(uint32_t now_ms) {
     }
 }
 
+void DafeiyuDisplay::UpdateAudioConsumers() {
+    const bool orb_visible =
+        !car_mode_ && !previewing_ && !mode_sel_active_ && ui_mode_ != kUiSubtitle &&
+        wake_state_ != 0 && GetConfig().wake_style == 0 && !spec_visible_ &&
+        wake_overlay_ != nullptr && !lv_obj_has_flag(wake_overlay_, LV_OBJ_FLAG_HIDDEN) &&
+        wake_orb_lv_ != nullptr && wake_orb_lv_->canvas != nullptr;
+    orb_audio_set_consumer_enabled(ORB_AUDIO_CONSUMER_VISUAL, orb_visible);
+    const bool spectrum_visible = !previewing_ && !mode_sel_active_ && ui_mode_ != kUiSubtitle &&
+                                  spec_visible_ && spec_root_ != nullptr &&
+                                  spec_canvas_ != nullptr &&
+                                  !lv_obj_has_flag(spec_root_, LV_OBJ_FLAG_HIDDEN);
+    spec_fft_set_consumer_enabled(spectrum_visible);
+}
+
 void DafeiyuDisplay::ApplyFaceMode() {
     /* ⚠️ 2026-11-02 教训：这里绝不能 early-return（眼睛不创建了，
        以前那行 `if (face_root_ == nullptr) return;` 会让呼吸球的显隐没人管，
@@ -4719,6 +6168,7 @@ void DafeiyuDisplay::ApplyFaceMode() {
             else          lv_obj_add_flag(wake_orb_lv_->canvas, LV_OBJ_FLAG_HIDDEN);
         }
     }
+    UpdateAudioConsumers();
 }
 
 void DafeiyuDisplay::SetWakeIndicator(int st) {
@@ -4741,6 +6191,7 @@ void DafeiyuDisplay::SetWakeIndicator(int st) {
         if (wake_overlay_ != nullptr) {
             lv_obj_add_flag(wake_overlay_, LV_OBJ_FLAG_HIDDEN);
         }
+        UpdateAudioConsumers();
         return;
     }
     /* ⚠️ 2026-11-06 第二版唤醒联动（用户实测第一版「会闪一下主题页」）：
@@ -4792,29 +6243,30 @@ void DafeiyuDisplay::SetWakeIndicator(int st) {
             lv_obj_add_flag(spec_root_, LV_OBJ_FLAG_HIDDEN);
         }
         spec_visible_ = false;
+        UpdateAudioConsumers();
         if (ext_theme_ >= 0) {
             /* 扩展主题（时钟/壁纸）下的待机恢复：装饰容器和角色保持隐藏，
                下面 ext_theme_ 分流段自会恢复对应图层（ShowWallpaperTheme /
                fclock），不能在这里把肥鱼放出来 —— 2026-11-06 用户报的
                「壁纸出现后肥鱼在左下角出现几秒」就是这条路径干的。 */
         } else {
-            pet_theme_show(1);
+            pet_theme_show(!previewing_);
             /* ⚠️ 只在开机过渡已经发生后才放角色（boot_finish_ms_ == 0 表示白幕那一下已走完）。
                否则开机后 Application 立刻调一次 SetWakeIndicator(0) 就会把角色提前放出来，
                白幕还没闪，人物先站在那儿了。 */
-            if (theme_pet_ != nullptr && boot_finished_ &&
+            if (theme_pet_ != nullptr && boot_finished_ && !previewing_ &&
                 (boot_finish_ms_ == 0 || boot_flash_ == nullptr)) {
                 lv_obj_remove_flag(theme_pet_, LV_OBJ_FLAG_HIDDEN);
             }
         }
-        if (sys_bar_ != nullptr) {
+        if (sys_bar_ != nullptr && !previewing_) {
             lv_obj_remove_flag(sys_bar_, LV_OBJ_FLAG_HIDDEN);
         }
         /* 扩展主题（时钟/壁纸）恢复视图：唤醒时只是临时藏了、没切主题。
            ⚠️ 必须放在上面角色 remove_flag 之后 —— 否则角色会被放出来
            浮在壁纸上面（角色创建晚于壁纸，LVGL 后建的在上）。 */
         if (ext_theme_ == kThemeClockExt) {
-            if (fclock_root_ != nullptr) {
+            if (fclock_root_ != nullptr && !previewing_) {
                 lv_obj_remove_flag(fclock_root_, LV_OBJ_FLAG_HIDDEN);
             }
             if (theme_pet_ != nullptr) {
@@ -4866,8 +6318,11 @@ void DafeiyuDisplay::SetWakeIndicator(int st) {
         else                    lv_obj_add_flag(wake_bar_[i], LV_OBJ_FLAG_HIDDEN);
     }
 
-    lv_obj_remove_flag(wake_overlay_, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_move_foreground(wake_overlay_);
+    if (!previewing_) {
+        lv_obj_remove_flag(wake_overlay_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(wake_overlay_);
+    }
+    UpdateAudioConsumers();
 }
 
 uint32_t DafeiyuDisplay::s_status_calls_ = 0;
@@ -4892,6 +6347,7 @@ void DafeiyuDisplay::EnterCarMode() {
         return;   /* 已在小车模式 */
     }
     car_mode_ = true;
+    UpdateAudioConsumers();
     /* ⚠️ 表情建在 lv_layer_top()：角色立绘 theme_pet_ 被 ApplyPetFix 搬到了
        top layer，建在 screen 会被角色整个盖住（2026-11-10 "表情没换"的根因）。
        2026-11-10 定案（用户给 docs/roboeyes-emotion.md）：造型 = RoboEyes
@@ -4924,6 +6380,17 @@ void DafeiyuDisplay::EnterCarMode() {
         lv_obj_add_flag(notification_label_, LV_OBJ_FLAG_HIDDEN);
     }
     ESP_LOGI(TAG, "小车模式已进入：%dx%d，xiaozhi_face_tft 表情接管显示", (int)LV_HOR_RES, (int)LV_VER_RES);
+}
+
+/* 2026-11-16 小车模式音量提示：交给表情层弹居中数字。
+   横屏那套 notification_label_ 在 car_mode_ 下被 ShowNotification 拦掉，
+   这里必须绕过去直接画，否则调音量完全没反馈（用户报的正是这个）。 */
+void DafeiyuDisplay::ShowCarVolumeHint(int level) {
+    DisplayLockGuard lock(this); /* 按键任务调用，要碰 LVGL 对象 */
+    if (!car_mode_ || car_face_ == nullptr) {
+        return;
+    }
+    car_face_->ShowVolumeHint(level);
 }
 
 /* ── 2026-11-11 行驶装饰动作 ──
@@ -4976,7 +6443,16 @@ void DafeiyuDisplay::CarDriveAction(const char* action, uint32_t hold_ms) {
     ESP_LOGI(TAG, "行驶动作 %s -> dir=%d emo=%d hold=%ums", action, dir, emo, (unsigned)hold_ms);
 }
 
+bool DafeiyuDisplay::WebExitCarMode() {
+    if (!car_mode_) {
+        return false;
+    }
+    car_exit_req_ = true;
+    return true;
+}
+
 void DafeiyuDisplay::SetCarFaceOnly(bool on) {
+    DisplayLockGuard lock(this);
     car_face_only_ = on;
     if (!car_mode_ || car_face_ == nullptr) {
         ESP_LOGI(TAG, "图传模式：屏上%s（非小车模式，忽略）", on ? "强制显示表情" : "回到待机时钟");
@@ -4988,10 +6464,11 @@ void DafeiyuDisplay::SetCarFaceOnly(bool on) {
        有个行驶装饰动作在跑（切状态会触发 speak_end 回撤等），ShowClock(true) 就被
        跳过，**而请求码照样被清掉**，时钟于是永远不回来。
        现在改成在这里直接调（持 LVGL 递归锁，跨任务安全），一步到位不等 OnTick。 */
-    DisplayLockGuard lock(this);
     car_clock_req_ = -1;
-    car_face_->ShowClock(!on);
-    car_face_->SetActive(true);
+    car_face_->ShowClock(!on && car_status_last_ <= 0);
+    if (!car_preview_hide_face_ && !mode_sel_active_ && car_face_shown_) {
+        car_face_->SetActive(true);
+    }
     ESP_LOGI(TAG, "图传模式：屏上%s", on ? "强制显示表情" : "回到待机时钟");
 }
 
@@ -5227,6 +6704,15 @@ void DafeiyuDisplay::SetEmotion(const char* emotion) {
     if (emotion == nullptr || !assets_ready_) {
         return;
     }
+    /* 2026-11-19：对话态角色被不透明黑层盖着（原因同上，见 OnTick 里的 SetVisible），
+       这里每来一个 emotion 都要**重新加载**一个 GIF —— 重分配 320x240 ARGB8888
+       画布 + 首帧解码，既看不见，又会把正在播的 speak 片段打断。
+       只保留上面那套「情绪 → 眼睛」映射，GIF 不动。
+       ⚠️ 只拦「真被盖住」的情况：字幕模式没有黑层，角色是可见的，照原样播。 */
+    if (CharacterCovered()) {
+        ESP_LOGD(TAG, "emotion '%s' 在被盖住的对话界面下，跳过 reaction clip", emotion);
+        return;
+    }
     // 正在播一次性片段（入场/情绪反应）就让它播完，别互相打断
     if (current_ != Clip::kNone && !IsLoopClip(current_)) {
         return;
@@ -5258,6 +6744,12 @@ void DafeiyuDisplay::SetChatMessage(const char* role, const char* content) {
     if (content == nullptr) {
         return;
     }
+
+    /* 2026-11-20 网页「打字聊天」：把 user/assistant 文本留一份给 /api/chat。
+       放在这里是因为所有对话文本都会经过 SetChatMessage，是最全的采集点。
+       只记 user/assistant，system 提示不入记录；内部指令（% 开头）在上游就被
+       拦掉了，不会走到这。 */
+    chatlog::Add(role, content);
 
     /* ── 2026-11-11 本地语音退出小车模式（设备端兜底，不依赖 LLM）──
        服务端把 ASR 文本以 role="user" 回传，这里直接做关键词匹配。
@@ -5345,13 +6837,15 @@ void DafeiyuDisplay::SetChatMessage(const char* role, const char* content) {
         auto theme = static_cast<LvglTheme*>(GetTheme());
         if (theme != nullptr) {
             auto tf = theme->text_font();
-            if (tf != nullptr && tf->font() != nullptr) {
-                lv_obj_set_style_text_font(subtitle_label_, tf->font(), 0);
-            }
+            const lv_font_t* f = (tf != nullptr) ? SafeFont(tf->font(), "歌词") : nullptr;
+            lv_obj_set_style_text_font(subtitle_label_,
+                                       f != nullptr ? f : &font_noto_sans_basic_20_4, 0);
         }
         lv_label_set_text(subtitle_label_, buf);
-        lv_obj_remove_flag(subtitle_label_, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_move_foreground(subtitle_label_);
+        if (!previewing_) {
+            lv_obj_remove_flag(subtitle_label_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_move_foreground(subtitle_label_);
+        }
         subtitle_until_ms_ = 0;
     }
 

@@ -46,6 +46,7 @@ public:
     void SetStatus(const char* status) override;
     void SetEmotion(const char* emotion) override;
     void SetChatMessage(const char* role, const char* content) override;
+    void SetActivationCode(const std::string& code, const std::string& message) override;
     void ClearChatMessages() override;
     void SetEmojiCollection(std::shared_ptr<EmojiCollection> collection) override;
     /** 摄像头拍照时：全屏显示预览，隐藏角色和时钟 */
@@ -83,7 +84,7 @@ public:
         语义也改了：网页切换 = 预览，不写 NVS；要记住得显式调 WebSaveView()。 */
     bool WebSetView(int id);
     /** 把当前（或刚请求还没上屏的）视图写成开机默认。
-        返回 false = 视图非法 / 壁纸没上传过。 */
+        返回 false = 视图非法。未上传壁纸时可保存上传引导页。 */
     bool WebSaveView();
     /** NVS 里记的开机默认视图 id（0..8/100/101），/api/state 回显用 */
     int  WebDefaultView() const;
@@ -131,16 +132,22 @@ public:
     /* 菜单项 id —— 板子侧的动作回调也用它认项（配网 / 重启）
        2026-11-15：删掉「音量」「亮度」两项（用户要求）——
        音量直接用音量键、亮度在网页里调，菜单里再放一遍只是多按两次。 */
+    /* ⚠️ 2026-11-17 用户定案：模式切换只走开机选择菜单，长按 BOOT 的菜单里
+       不再显示 kMenuTheme / kMenuClock / kMenuCar（实际显示项见 .cc 的
+       kMenuVisible 表）。枚举值保留，MCP/语音等其它入口仍在用。 */
     enum MenuItem {
-        kMenuTheme = 0, // 大肥鱼系列：只在这 9 套里循环，绝不落到时钟/壁纸
-        kMenuClock,     // 2026-11-06 直达「翻页时钟」扩展主题（原来只是临时浮层）
-        kMenuWallpaper, // 2026-11-06 直达「自定义壁纸」扩展主题
-        kMenuQr,        // 控制页二维码
+        kMenuTheme = 0,  // 大肥鱼系列：只在这 9 套里循环，绝不落到时钟/壁纸
+        kMenuClock,      // 2026-11-06 直达「翻页时钟」扩展主题（原来只是临时浮层）
+        kMenuWallpaper,  // 2026-11-06 直达「自定义壁纸」扩展主题
+        kMenuQr,         // 控制页二维码
         kMenuWifi,
-        kMenuCar,       // 2026-11-10 小车模式（板级写 NVS + 重启生效，进=竖屏/退=回横屏）
-        kMenuOrient,    // 2026-11-14 横竖屏切换（板级写 NVS + 重启生效）
-        kMenuInterrupt, // 2026-11-15 语音打断开关（display 内直接改，走 Application，NVS voice/interrupt）
+        kMenuCar,     // 2026-11-10 小车模式（板级写 NVS + 重启生效，进=竖屏/退=回横屏）
+        kMenuOrient,  // 2026-11-14 横竖屏切换（板级写 NVS + 重启生效）
+        kMenuInterrupt,  // 2026-11-15 语音打断开关（display 内直接改，走 Application，NVS
+                         // voice/interrupt）
         kMenuReboot,
+        kMenuExit,     // 收起菜单
+        kMenuCarExit,  // 保留 CAM 原枚举值，在末尾追加退出小车
         kMenuCount
     };
     void MenuRequest(MenuReq req) { menu_req_ = static_cast<int>(req); }
@@ -168,6 +175,14 @@ public:
        退出走菜单「小车模式」项 → 板级写 NVS + 重启回横屏。 */
     void EnterCarMode();
     bool CarModeActive() const { return car_mode_; }
+    /** 2026-11-16 小车模式音量提示（0~10）：屏幕中央弹数字，1.5s 消失。
+        非小车模式是空操作（横屏那边走 ShowNotification）。任意线程可调。 */
+    void ShowCarVolumeHint(int level);
+
+    /** 2026-11-16 时钟模式下双击音量键 → 循环时钟样式（5 档，最后一档是
+        天气场景）。只写共享状态 + NVS，不碰 LVGL 对象，任意线程可调；
+        真正重绘在 ClockTick 里。 */
+    void NextClockStyle(int dir) { CycleClockStyle(dir); }
 
     /* ── 2026-11-15 开机模式选择（主题 / 小车 / 字幕）──
        NVS `lcd_display/ui_mode`：0=主题 1=小车 2=字幕。
@@ -180,6 +195,10 @@ public:
     /* Display 基类接口（协议层用）：启动成功音要等列表收起后才播 */
     bool IsModeSelectActive() const override { return mode_sel_active_; }
     void ModeSelectRequest(ModeReq req) { mode_req_ = static_cast<int>(req); }
+    /** 2026-11-16 运行期打开「系统模式选择」列表。
+        ⚠️ 2026-11-17 用户定案：模式切换只走开机那一次，**长按 BOOT 不再调它**
+        （小车模式下长按已改成打开普通菜单），代码保留但当前无调用者。 */
+    void ShowModeSelect() { mode_show_req_ = true; }
     int UiModeId() const { return ui_mode_; }
     /** 运行期热切（只支持 主题 <-> 字幕；小车必须重启，调用会被忽略） */
     void SetUiMode(int mode);
@@ -190,10 +209,13 @@ public:
         ⚠️ 非车模式调用是空操作，调用方不用判断。 */
     void CarDriveAction(const char* action, uint32_t hold_ms);
 
-    /** 2026-11-12 图传模式：强制屏上只显示表情（不出待机时钟）。
-       进入图传时网页调 true，退出调 false 交回"待机显示时钟"的常规行为。
-        跨线程安全：只置标志，真正的 ShowClock 在 OnTick（LVGL 线程）里做。 */
+    /** 2026-11-18 遥控界面：强制屏上只显示表情（不出待机时钟）。
+       网页进控制页时调 true（带 60 秒保活），回主页调 false 交回
+       "待机显示时钟"的常规行为。跨线程安全（取 LVGL 锁）。 */
     void SetCarFaceOnly(bool on);
+    bool CarFaceOnly() const { return car_face_only_; }
+    /** HTTP/菜单只投递请求，落盘和重启统一在 LVGL tick 执行。 */
+    bool WebExitCarMode();
 
     /** 绝对切到某一套主题（id 见 pet_theme_id_t）。
         只置请求标志，真正切换在 tick 里做 —— 跨线程安全，同 SwitchTheme。
@@ -214,6 +236,10 @@ private:
        car_face_state_req_：SetStatus（非 LVGL 线程）投递的目标表情，
          -1=无请求，0=Sleeping，1=Awake；OnTick（LVGL 线程）消费。 */
     bool car_mode_ = false;
+    /* 2026-11-17 用户级设计铁律：待机 UI 与对话 UI 物理隔离。
+       设备状态 != idle 时置 true，OnTick 里所有待机渲染（时钟/天气/壁纸/
+       主题装饰/角色动画/频谱/待机小动作）全部跳过，只留对话 UI。 */
+    bool conv_active_ = false;
     class RoboFace* car_face_ = nullptr;   // 2026-11-10 RoboEyes 造型（LVGL 彩屏版）
     /* 2026-11-15 顶部状态文字（连接中/聆听中/说话中），挂在 RoboFace::Root() 下，
        随表情层一起显示/隐藏；文本由 SetStatus 的小车模式分支更新。 */
@@ -291,13 +317,20 @@ private:
     void UpdateClock();
     void SetClockVisible(bool visible);
     /** 翻页时钟模式（2026-11-06）：canvas 像素直绘，分钟变化时卡片翻页。
-       只能在 LVGL 线程调；浮层只能隐藏不能删除（同菜单约定）。 */
+       持有 LVGL 锁时调用；退出视图释放对象和缓冲，对话中临时隐藏则保留。 */
     void ShowClockMode();
     void CloseClockMode();
     void ClockTick();
+    /** 2026-11-16 天气场景样式：背景由 wx_scene 写 fclock_buf_，
+        文字用一组 label 叠在上面。只在 LVGL 线程（OnTick）里调。 */
+    void WeatherClockTick();
+    void BuildWeatherLabels();
+    /** 按当前样式摆日期行、显隐天气文字组（切换样式时调一次，别每帧调） */
+    void ApplyClockDateLayout();
     /** 扩展主题「自定义壁纸」：全屏壁纸 + 时钟卡片，角色隐藏。
         只能进扩展主题分流（ApplyThemeTo）和 tick 里调。 */
     void ShowWallpaperTheme();
+    void UpdateWallpaperHint();
     void CloseWallpaperTheme();
     /** 重新摆放各图层（桌面模式：角色居中 / 信息模式：时钟居中，角色让到右下角） */
     void ApplyLayout(bool info_mode);
@@ -312,7 +345,7 @@ private:
     void CreateBootScreen();
     void UpdateBootScreen();
     void FinishBootScreen();
-    /** 系统消息：配网 / 激活验证码 / 升级进度，底部中文 + 大号验证码 */
+    /** 普通系统消息：配网提示 / 升级进度。激活码使用独立界面。 */
     void ShowSystemMessage(const char* text);
     /** 刷新屏幕上的 IP（每 5 秒查一次，拿到就一直显示） */
     void UpdateIpLabel();
@@ -336,6 +369,39 @@ private:
     Clip return_clip_ = Clip::kNone;  // 一次性播完的落点（优先于 base_）
     Clip pending_ = Clip::kNone;    // 资产没就绪时暂存的期望片段
     Clip requested_ = Clip::kNone;  // 已请求、等 tick 真正装载的片段
+    /* 2026-11-19：对话期间推迟装载。被黑层盖住时 PlayLocked 只记状态不装载
+       （装载要释放旧画布再重新分配 ~300KB PSRAM + 首帧解码，全程看不见），
+       黑层收起后由 tick 补装一次。 */
+    bool gif_load_deferred_ = false;
+
+    /** 角色当前是否被全屏层完全挡住（对话唤醒黑层 / 小车大眼睛）。
+        挡住时装载、解码、动效全是白干 —— 对话态的三处判断都走这个函数。
+        ⚠️ 只判「真被盖住」：字幕模式不弹黑层，角色是可见的，不能被误判。 */
+    bool CharacterCovered() const {
+        if (car_mode_ || previewing_) {
+            return true;
+        }
+        return wake_overlay_ != nullptr && !lv_obj_has_flag(wake_overlay_, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    /** 立绘对象此刻该不该露出来。
+        ⚠️ 2026-11-19 修「主题模式两个角色重叠」：上一轮在 PlayLocked 装载成功后
+           无条件 remove_flag(HIDDEN)，把主题模式下本该永久隐藏的旧立绘放了出来。
+           判定必须和 ShowPetLayer（dafeiyu_display.cc:5092）完全一致：
+           主题接管 / 字幕模式 / 对话黑层下都不许露。 */
+    bool LegacyPetActive() const { return !theme_ready_ && !InExtTheme() && ui_mode_ == kUiTheme; }
+
+    void ApplyPetImageVisibility() {
+        if (pet_image_ == nullptr) {
+            return;
+        }
+        const bool show = LegacyPetActive() && !CharacterCovered();
+        if (show) {
+            lv_obj_remove_flag(pet_image_, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_add_flag(pet_image_, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
     // 顶部状态栏：电量 + WiFi。
     // ⚠️ 创建顺序很重要 —— 必须排在 pet_image_ 之后！LVGL 是后建的盖在上面，
     // 立绘是全屏的，早建的会被整块遮住（音量胶囊看不见就是这个原因）。
@@ -355,6 +421,7 @@ private:
     int boot_breath_ = 0;             // 呼吸相位计数器
     lv_obj_t* boot_cfg_label_ = nullptr;  // 配网信息（热点名 + 访问地址），融入开机动画用
     bool ui_settled_ = false;             // 首次 tick 才会 true：那时布局才算完，可以安全定位
+    int last_pet_theme_ = 0;
     bool theme_ready_ = false;            // 主题引擎是否创建成功（失败则回退旧界面）
     lv_obj_t* theme_pet_ = nullptr;       // 主题的角色对象：需每帧提最前，见 tick 里的说明
     /* ── 扩展主题（2026-11-06 用户要求三大主题：大肥鱼系列/翻页时钟/自定义壁纸）──
@@ -370,6 +437,7 @@ private:
        真正的切换在 tick 里做 —— LVGL 不是线程安全的，跨线程调用必崩。 */
     volatile int theme_switch_req_ = 0;
     void ApplyThemeSwitch(int dir);       // 真正的切主题，只可在 tick（LVGL 线程）里调
+    void ReleasePetTheme();               // 持有 LVGL 锁时释放角色与装饰
 
     /** 刷新电量/WiFi；内部自带 3 秒节流，可以每 tick 放心调 */
     void UpdateStatusBar();
@@ -422,6 +490,7 @@ private:
     void AnimateEyes(uint32_t now_ms);
     void DrawMouth(int mood, int open);      // 细弧线嘴：抛物线(微笑/撇嘴) 或 椭圆(O)
     void ApplyFaceMode();
+    void UpdateAudioConsumers();  // Call with the display lock held after visibility changes.
 
     /* 开机过渡：整屏白幕闪一下再淡出，遮住「人物已出现、时钟还没来」那段割裂，
        同时让角色淡入。只在开机动画收起时触发一次。 */
@@ -432,7 +501,7 @@ private:
     lv_obj_t* menu_root_ = nullptr;                 // 覆盖层（挂在 top layer，盖住角色）
     lv_obj_t* menu_row_[kMenuCount] = {nullptr};
     lv_obj_t* menu_tip_ = nullptr;                  // 底部操作提示
-    int  menu_sel_ = 0;                             // 当前选中项
+    int menu_sel_ = 0;  // 当前选中行（**显示表下标**，不是 MenuItem 值）
     volatile int menu_req_ = 0;                     // 按键任务写 / LVGL 任务读
     bool menu_open_ = false;
     std::function<bool(int)> menu_action_;
@@ -454,14 +523,59 @@ private:
     uint32_t mode_sel_deadline_ms_ = 0;
     lv_obj_t* mode_root_ = nullptr;
     lv_obj_t* mode_title_ = nullptr;
-    lv_obj_t* mode_row_[3] = {nullptr};
+    /* 2026-11-16 第 4 项「天气时钟」：选中后把主题记忆成扩展 100（天气场景）
+       并重启，ui_mode 仍是主题 —— 避免把 ui_mode 值域扩成 4 个分支。 */
+    static constexpr int kModeSelCount = 4;
+    static constexpr int kModeSelWeather = 3;
+    lv_obj_t* mode_row_[kModeSelCount] = {nullptr};
+    /* 2026-11-17 视觉重做（用户要求「朋克一点、有设计感」）：
+       每一项 = 卡片(card) + 左侧霓虹条(accent) + 序号(idx, 01~04)
+       + 右侧英文代号(en)，中文名仍是 mode_row_（要跟着主题字库换）。
+       （2026-11-17 用户要求删掉了标题后面的品红色块与顶部 SYS//BOOT 小字）
+       全部只建一次、只改颜色，所以选择切换不需要重建对象。 */
+    lv_obj_t* mode_card_[kModeSelCount] = {nullptr};
+    lv_obj_t* mode_accent_[kModeSelCount] = {nullptr};
+    lv_obj_t* mode_idx_[kModeSelCount] = {nullptr};
+    lv_obj_t* mode_en_[kModeSelCount] = {nullptr};
     lv_obj_t* mode_tip_ = nullptr;
     lv_obj_t* mode_bar_ = nullptr;
-    void BuildModeSelectUI();
+    /* 2026-11-16：菜单在 ~650ms 就建了，那时 assets 还没挂上，主题字体还是
+       basic（890 字、没有「天」），所以标题/行文字会出一行方块。
+       记下建菜单时刻 + 当时用的字体，assets 到位后字体指针会变，发现变了就重设一次。
+       建菜单时刻还兼作按键保护窗口的起点：BOOT(GPIO0) 挂在 USB 串口自动下载电路上，
+       串口工具一开/关就等于按了 BOOT，实测菜单刚出来就被"确认"掉。 */
+    uint32_t mode_sel_born_ms_ = 0;
+    /* 2026-11-17「选择有延时」的真凶之一：按键保护窗口（3 秒内按键全丢）
+       本来只为开机那一次挡串口 DTR 抖动。运行期打开（小车长按 BOOT）也套用
+       的话，列表刚出来那 3 秒按音量键毫无反应 —— 用户看到的就是「卡一下」。
+       所以只有开机那次置 true。 */
+    bool mode_sel_guard_keys_ = true;
+    const lv_font_t* mode_sel_font_ = nullptr;
+    volatile bool mode_show_req_ = false;  // 按键任务置位 / tick 里建并显示列表
+    void ShowModeSelectNow();
+    /* from_boot=true：开机那次，遇到 boot_menu_skip 要跳过（刚选完重启回来的）
+       from_boot=false：运行期打开（小车长按），绝不能跳 */
+    void BuildModeSelectUI(bool from_boot = true);
     void ApplyModeSelectRequest();
     void UpdateModeSelectUI();
     void ModeSelectMove(int dir);
     void ModeSelectFinish(bool confirmed);
+    void RefreshModeSelectFont();
+
+    /* ── 2026-11-17 配网独立界面 ──
+       用户要求：配网时屏上要直接看到「WiFi 名」和「IP」，而不是一条 20 秒
+       就消失的通知。内容每 1 秒从 WifiManager 取（AP 刚起来时 SSID 还是空串），
+       只在「设备状态=WifiConfiguring 且 AP 真开着」期间显示，退出配网自动收起。
+       ⚠️ 模式选择列表开着时不显示 —— 两个全屏面板会每帧抢 lv_layer_top 顶层。 */
+    lv_obj_t* cfg_root_ = nullptr;   // 全屏黑板
+    lv_obj_t* cfg_title_ = nullptr;  // 「配网模式」（主题字库，assets 到位后补字体）
+    lv_obj_t* cfg_ssid_ = nullptr;   // 热点名（大号拉丁）
+    lv_obj_t* cfg_url_ = nullptr;    // 访问地址（大号拉丁）
+    uint32_t cfg_last_ms_ = 0;       // 1 秒节流
+    bool cfg_visible_ = false;
+    void UpdateWifiConfigScreen();
+    void BuildWifiConfigScreen();
+    void HideWifiConfigScreen();
 
     /* ── 2026-11-15 字幕模式 ──
        整屏只有三块：顶部状态文字（待命/连接中/聆听中/说话中）、
@@ -532,6 +646,56 @@ private:
     bool    fclock_colon_ = true;           // 冒号亮/灭
     uint32_t fclock_last_blink_ms_ = 0;
     int8_t  fclock_style_ = -1;             // 翻页时钟样式（NVS 记忆，-1=未载入）
+
+    /* ── 2026-11-16 天气场景样式（kFcStyleWeather）──
+       整屏背景由 wx_scene 直接写进 fclock_buf_（复用翻页时钟那块 PSRAM 缓冲，
+       尺寸一致，不额外占内存），文字用 LVGL label 叠在 fclock_root_ 上。 */
+    lv_obj_t* wclock_time_ = nullptr;  // HH:MM 大字
+    lv_obj_t* wclock_desc_ = nullptr;  // 天气现象（阴/小雨…）
+    lv_obj_t* wclock_temp_ = nullptr;  // 当前温度
+    lv_obj_t* wclock_sub_ = nullptr;   // 体感 + 今日高低温
+    lv_obj_t* wclock_aqi_ = nullptr;   // AQI 文字（作为下面那个胶囊的子对象）
+    /* 2026-11-17 对齐原型：AQI 是个按等级变色的圆角胶囊（优绿/良黄/轻度污染红…），
+       不是一行白字。box 负责底色与圆角，wclock_aqi_ 是它里面的文字。 */
+    lv_obj_t* wclock_aqi_box_ = nullptr;
+    lv_obj_t* wclock_season_ = nullptr;  // 季节
+    /* 2026-11-17 用户要求：日期下面显示农历（表见 wx_lunar.c，逐日校验过） */
+    lv_obj_t* wx_lunar_ = nullptr;
+    /* ── 2026-11-17 天气页第二版（用户要求：时段/季节/天气联动 + 重排 + 动态 + 状态条）──
+       顶行右侧补 WiFi 三格信号与电池（原来主题模式只有字幕模式有这两样）；
+       顶行左侧是时段代号（DAWN/DAY/DUSK/NIGHT，纯拉丁，避免缺字）；
+       时间下方一条扫描光带做动态点缀（纯位置动画，不重绘背景）。
+       ⚠️ 配色随时段联动：白天背景很亮，白字会糊成一团 → 白天用深蓝黑。 */
+    lv_obj_t* wx_wifi_[3] = {nullptr, nullptr, nullptr};
+    lv_obj_t* wx_batt_frame_ = nullptr;
+    lv_obj_t* wx_batt_fill_ = nullptr;
+    lv_obj_t* wx_tag_ = nullptr;    // 时段代号
+    lv_obj_t* wx_sweep_ = nullptr;  // 时间下方扫描光带
+    /* 2026-11-17 按原型 weather-clock-preview.html 的 drawInfo() 对齐：
+       季节做成半透明圆角胶囊、天气现象前画程序化图标、
+       底部条改成「温度 + 体感 + 今日高低温温度条（带当前温度白点）」。
+       ⚠️ 原型是 13/11px 中文，本板只有 20px 全量字库，所以纵向位置按原型、
+       字号按可用字库放大，别照抄像素值。 */
+    lv_obj_t* wx_season_box_ = nullptr;  // 季节胶囊底（半透明圆角）
+    /* ⚠️ 天气图标不建 LVGL canvas：canvas 是 RGB565，没有 alpha，
+       在远山/雾带上会糊出一块方形底。图标直接在 wx_scene 的背景帧缓冲里画
+       （见 scene_render_bg 末尾），文字层只要给图标让出左边 28px 即可。 */
+    lv_obj_t* wx_rng_track_ = nullptr;  // 今日温度条轨道
+    lv_obj_t* wx_rng_fill_ = nullptr;   // 温度条已填充段
+    lv_obj_t* wx_rng_dot_ = nullptr;    // 当前温度白点
+    lv_obj_t* wx_rng_min_ = nullptr;    // 低温数字（montserrat 14）
+    lv_obj_t* wx_rng_max_ = nullptr;    // 高温数字
+    uint32_t wx_status_ms_ = 0;         // WiFi/电量 3 秒节流
+    int8_t wx_dark_ = -1;               // 上次应用的深浅配色（-1=未知）
+    void UpdateWeatherStatus();
+    void ApplyWeatherPalette(bool dark);
+    bool wclock_built_ = false;          // label 组是否已创建
+    uint32_t wclock_last_draw_ms_ = 0;   // 背景帧节流（90ms ≈ 11fps）
+    uint32_t wclock_tick_ms_ = 0;        // 场景粒子动画时间轴
+    uint16_t wclock_last_min_ = 0xFFFF;  // 文本刷新判据：分钟
+    int32_t wclock_last_update_ = 0;     // 文本刷新判据：数据 updated_at
+    int wclock_last_aqi_ = -1;
+    int8_t fclock_date_style_ = -1;  // 日期行/文字组当前按哪套样式摆过
     /** 双击音量键在时钟主题下的分流目标：在 4 套样式里循环（NVS 记忆） */
     void CycleClockStyle(int dir);
 
@@ -578,13 +742,17 @@ private:
     uint32_t boot_spin_ = 0;        // 圆环转角（tick 里推进，不用 lv_anim，省得管生命周期）
     bool boot_finished_ = false;
 
-    // 系统消息（配网 / 激活 / 升级）
-    lv_obj_t* sys_label_ = nullptr;      // 中文说明（用主题字体，能渲染中文）
-    lv_obj_t* sys_code_label_ = nullptr; // 大号验证码（数字，48 号字）
-    uint32_t sys_msg_ms_ = 0;           // 系统消息显示时刻（20 秒后自动收）
+    // 系统消息（配网 / 升级）
+    lv_obj_t* sys_label_ = nullptr;
+    uint32_t sys_msg_ms_ = 0;
+    // 激活界面独立置顶，直到服务器确认完成，不走普通消息的超时。
+    lv_obj_t* activation_root_ = nullptr;
+    lv_obj_t* activation_code_label_ = nullptr;
+    lv_obj_t* activation_message_label_ = nullptr;
 
     // 壁纸（RGB565 原始像素，网页上传，存在 storage 分区）
     lv_obj_t* wallpaper_image_ = nullptr;
+    lv_obj_t* wallpaper_hint_ = nullptr;
     lv_image_dsc_t wallpaper_dsc_{};
     uint8_t* wallpaper_buf_ = nullptr;
     /** 壁纸主题的左上大时钟（2026-11-06 用户要求：时间放左边、

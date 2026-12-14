@@ -179,6 +179,15 @@ void LvglGif::NextFrame() {
         return;
     }
 
+    /* 2026-11-19：不可见时直接返回 —— 定时器照跑，但 gd_get_frame /
+       gd_render_frame / 帧回调全跳过。playing_ 故意不动：
+       上层用 IsPlaying() 判「一次性片段播完没有」，置 false 会引起误切换。
+       注意不能更新 last_call_：恢复可见时 elapsed 已经够大，
+       lv_tick_elaps 自然会立刻出下一帧，不会卡在旧相位。 */
+    if (!visible_) {
+        return;
+    }
+
     // Check if we're in loop wait state (only for infinite loop GIFs with delay)
     if (loop_waiting_) {
         uint32_t wait_elapsed = lv_tick_elaps(loop_wait_start_);

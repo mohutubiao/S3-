@@ -4,9 +4,13 @@
 /* 2026-11-16 这两个钩子分两档，别再合成一个宏：
    · 唤醒球（orb_*）只有 cam 完整版编译，别的板子链不到 orb_feed_pcm_global；
    · 音乐频谱（spec_fft.c）精简版也要 —— 说话/放歌时用真 FFT 画柱子。
-   合成一个宏会让精简版报「orb_audio.h: No such file or directory」。 */
-#if CONFIG_BOARD_TYPE_ZHENGCHEN_CAM
-#include "orb_audio.h"      // orb_feed_pcm_global：把播放/录音 PCM 转成唤醒球的电平
+   合成一个宏会让精简版报「orb_audio.h: No such file or directory」。
+   2026-11-20 更正：1.54 精简版也要 orb —— 它的 WS2812「彩灯律动」效果
+   唯一的数据源就是 orb_peek_audio_global()，不喂就恒为 0（灯只会 12% 底亮）。
+   两块板的 orb_audio.c/spec_fft.c 在 main/CMakeLists.txt:903 是同一个条件编进来的，
+   所以这里可以放心一起开。 */
+#if CONFIG_BOARD_TYPE_ZHENGCHEN_CAM || CONFIG_BOARD_TYPE_ZHENGCHEN_1_54TFT_DAFEIYU
+#include "orb_audio.h"      // orb_feed_pcm_global：把播放/录音 PCM 转成唤醒球/彩灯律动的电平
 #endif
 #if CONFIG_BOARD_TYPE_ZHENGCHEN_CAM || CONFIG_BOARD_TYPE_ZHENGCHEN_1_54TFT_DAFEIYU
 #include "spec_fft.h"       // 2026-11-06 音乐频谱：输出 PCM 专用通道（只 memcpy，FFT 在显示任务做）
@@ -26,20 +30,21 @@ AudioCodec::AudioCodec() {
 AudioCodec::~AudioCodec() {
 }
 
-void AudioCodec::OutputData(std::vector<int16_t>& data) {
+void AudioCodec::OutputData(const int16_t* data, size_t size) {
     /* 2026-11-02：把播放中的 PCM 丢给唤醒声波 —— 这是所有板子共用的出口，
        一处挂钩对所有音频方案（ES8311/ES8388/NoCodec…）都生效。
        orb_feed_pcm_global 内部只做 Goertzel + 量化，不碰 LVGL、不加锁。 */
-    if (!data.empty()) {
-#if CONFIG_BOARD_TYPE_ZHENGCHEN_CAM
-        orb_feed_pcm_global(data.data(), (int)data.size());
+    if (size > 0) {
+#if CONFIG_BOARD_TYPE_ZHENGCHEN_CAM || CONFIG_BOARD_TYPE_ZHENGCHEN_1_54TFT_DAFEIYU
+        /* 2026-11-20：1.54 版也喂 —— 它的 WS2812 彩灯律动靠这份电平 */
+        orb_feed_pcm_global(data, (int)size);
 #endif
 #if CONFIG_BOARD_TYPE_ZHENGCHEN_CAM || CONFIG_BOARD_TYPE_ZHENGCHEN_1_54TFT_DAFEIYU
         /* 2026-11-06 音乐频谱专用通道：只 memcpy 进环形缓冲，FFT 在 LVGL
            tick 里做（音频路径零计算 —— 上次音乐卡顿的教训）。
            只加在 OutputData，InputData 不动：麦克风链路喂进来会导致
            待机听环境声时频谱乱跳。 */
-        spec_fft_feed_pcm(data.data(), (int)data.size());
+        spec_fft_feed_pcm(data, (int)size);
 #endif
     }
     /* ── 2026-11-15 防「咔哒/字被切碎」：缓冲区余量本来是 0 ──────────────
@@ -53,16 +58,16 @@ void AudioCodec::OutputData(std::vector<int16_t>& data) {
        成倍吃掉（+11KB/倍），这里零内存成本拿同样的效果。 */
     const int output_rate = output_sample_rate_;
     const int slice = output_rate > 0 ? output_rate / 50 : 0;   /* 20ms 一片 */
-    if (slice <= 0 || static_cast<int>(data.size()) <= slice) {
-        Write(data.data(), data.size());
+    if (slice <= 0 || static_cast<int>(size) <= slice) {
+        Write(data, static_cast<int>(size));
         return;
     }
-    for (size_t offset = 0; offset < data.size(); offset += static_cast<size_t>(slice)) {
-        int n = static_cast<int>(data.size() - offset);
+    for (size_t offset = 0; offset < size; offset += static_cast<size_t>(slice)) {
+        int n = static_cast<int>(size - offset);
         if (n > slice) {
             n = slice;
         }
-        Write(data.data() + offset, n);
+        Write(data + offset, n);
     }
 }
 

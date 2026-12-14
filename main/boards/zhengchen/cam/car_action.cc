@@ -6,14 +6,17 @@
 #include "car_action.h"
 
 #include <esp_log.h>
+#include <esp_random.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <freertos/task.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 
 #include "dafeiyu_display.h"
 #include "esp_now_link.h"
@@ -29,17 +32,65 @@ struct Step {
     int8_t steer;
     int8_t throttle;
     uint16_t ms;
+    /* 2026-11-18 晚：可选的头部姿态（0 = 不带头部，沿用从机当前姿态）。
+       用绝对角度码（action=4）下发，从机本地缓动；
+       预设动作表用 {steer, throttle, ms} 聚合初始化，这两个字段自动为 0。 */
+    uint8_t nod_deg = 0;
+    uint8_t shake_deg = 0;
+    uint8_t src = 0;  // 2 = synchronized wheel/head steps, with linear steering on C3.
 };
 
 struct Job {
+    uint32_t generation;
     uint8_t count;
     Step steps[kMaxSteps];
 };
 
 QueueHandle_t g_q = nullptr;
 TaskHandle_t g_task = nullptr;
-volatile bool g_abort = false;
-volatile bool g_busy = false;
+std::mutex g_control_mu;
+std::atomic<uint32_t> g_generation{0};
+std::atomic<bool> g_busy{false};
+// Protected by g_control_mu: -1 = continuous manual motion, 0 = no manual lease.
+int64_t g_manual_until_ms = 0;
+int64_t g_explore_until_ms = 0;  // Protected by g_control_mu.
+
+bool ExploreActiveLocked() {
+    if (g_explore_until_ms > esp_timer_get_time() / 1000)
+        return true;
+    LinkStatus status;
+    return EspNowLink::Get().Status(&status) && (status.flags & TLM_FLAG_EXPLORE) != 0;
+}
+
+bool StopExploreLocked() {
+    if (!ExploreActiveLocked())
+        return true;
+    const bool sent = EspNowLink::Get().SendExplore(0, 100, 120);
+    if (sent)
+        g_explore_until_ms = 0;
+    return sent;
+}
+
+bool ManualActiveLocked() {
+    return g_manual_until_ms < 0 || g_manual_until_ms > esp_timer_get_time() / 1000;
+}
+
+void PrepareManualLocked(int steer, int throttle, uint16_t ms) {
+    ++g_generation;
+    if (g_q != nullptr)
+        xQueueReset(g_q);
+    g_busy = false;
+    g_manual_until_ms =
+        (steer != 0 || throttle != 0) ? (ms != 0 ? esp_timer_get_time() / 1000 + ms : -1) : 0;
+}
+
+/* ── 2026-11-20 头部小动作搬到主机（用户要求）──
+   主机自己知道"车在动"（它刚发过非零指令），所以由它每 4~9 秒发一个小幅头姿；
+   从机那边同样的小动作已被限制成"只在纯聊天不动车时跑"，避免两边打架。 */
+std::atomic<bool> g_fidget{false};
+volatile int64_t g_last_drive_ms = 0;
+TaskHandle_t g_fidget_task = nullptr;
+constexpr int kFidgetStack = 2560;
 
 /* ── 预设动作表（幅度/时长照 C3MINI 的口径，混控交给从机 Motor2WD）──
    注意 steer>0 = 右转，throttle>0 = 前进（与 car_cmd_t 一致）。 */
@@ -52,6 +103,11 @@ const Step kSpinRight[] = {{100, 0, 1500}};
 const Step kQuickFwd[]  = {{0, 70, 300}};
 const Step kQuickBwd[]  = {{0, -60, 300}};
 const Step kStop[]      = {{0, 0, 0}};
+// src=2 跳过从机转向曲线；等量油门/转向使另一轮目标为零。
+const Step kLeftWheelForward[] = {{35, 35, 1500, 0, 0, 2}};
+const Step kLeftWheelBackward[] = {{-35, -35, 1500, 0, 0, 2}};
+const Step kRightWheelForward[] = {{-35, 35, 1500, 0, 0, 2}};
+const Step kRightWheelBackward[] = {{35, -35, 1500, 0, 0, 2}};
 const Step kWiggle[]    = {{-70, 35, 200}, {70, 35, 200}, {-70, 35, 200}, {70, 35, 200}};
 
 /* ── 装饰动作库（2026-11-14 扩充）──
@@ -63,26 +119,23 @@ const Step kWiggle[]    = {{-70, 35, 200}, {70, 35, 200}, {-70, 35, 200}, {70, 3
         250ms、speak_end 只后退 220ms，一长一短，几十次之后车就一路往前漂）。
      ③ 绝不写单边动作（只有第二段、没有回程段）。
    幅度/时长照 C3MINI 口径；steer>0 = 右转，throttle>0 = 前进。 */
-const Step dWake[]       = {{0, 45, 150}, {0, -45, 150}};                  /* 点头 */
-const Step dSpeakStart[] = {{0, 55, 200}, {0, -55, 200}};                  /* 前冲再收回来 */
-const Step dSpeakEnd[]   = {{0, -40, 160}, {0, 40, 160}};                  /* 收一下再回 */
-const Step dHappy[]      = {{-55, 0, 120}, {55, 0, 120},
-                            {-55, 0, 120}, {55, 0, 120}};                  /* 开心左右摇 */
-const Step dLoving[]     = {{0, 35, 140}, {0, -35, 140},
-                            {0, 35, 140}, {0, -35, 140}};                  /* 蹭两下 */
-const Step dSad[]        = {{0, -35, 200}, {0, 35, 260}};                  /* 缩一下，慢慢回 */
-const Step dShock[]      = {{-75, 0, 100}, {75, 0, 100},
-                            {0, -55, 90}, {0, 55, 140}};                   /* 甩头 + 后缩回 */
-const Step dAngry[]      = {{-80, 0, 90}, {80, 0, 90},
-                            {-80, 0, 90}, {80, 0, 90}};                    /* 快速抖 */
-const Step dThink[]      = {{-45, 0, 200}, {45, 0, 200}};                  /* 歪头 */
-const Step dConfused[]   = {{-60, 0, 130}, {60, 0, 130},
-                            {-60, 0, 130}, {60, 0, 130}};                  /* 左右看 */
-const Step dNod[]        = {{0, 40, 120}, {0, -40, 120},
-                            {0, 40, 120}, {0, -40, 120}};                  /* 连点两下 */
-const Step dShy[]        = {{-35, 0, 220}, {35, 0, 220}};                  /* 害羞扭一下 */
-const Step dLookAround[] = {{-70, 0, 260}, {70, 0, 260},
-                            {-70, 0, 260}, {70, 0, 260}};                  /* 环顾四周 */
+/* ⚠️ 2026-11-20 用户要求「轮子幅度大一点」：纯转向类（throttle=0）放大约 35%，
+   前后类放大约 20%（前后量大容易被距离保护拦成"只退不回"，保守些）。
+   注意从机 Drive() 还会再乘一次网页全局速度滑块，滑块 30% 时这些值都会缩小。 */
+const Step dWake[] = {{0, 55, 150}, {0, -55, 150}};                               /* 点头 */
+const Step dSpeakStart[] = {{0, 62, 200}, {0, -62, 200}};                         /* 前冲再收回来 */
+const Step dSpeakEnd[] = {{0, -45, 160}, {0, 45, 160}};                           /* 收一下再回 */
+const Step dHappy[] = {{-75, 0, 120}, {75, 0, 120}, {-75, 0, 120}, {75, 0, 120}}; /* 开心左右摇 */
+const Step dLoving[] = {{0, 42, 140}, {0, -42, 140}, {0, 42, 140}, {0, -42, 140}}; /* 蹭两下 */
+const Step dSad[] = {{0, -40, 200}, {0, 40, 260}}; /* 缩一下，慢慢回 */
+const Step dShock[] = {{-95, 0, 100}, {95, 0, 100}, {0, -65, 90}, {0, 65, 140}}; /* 甩头 + 后缩回 */
+const Step dAngry[] = {{-95, 0, 90}, {95, 0, 90}, {-95, 0, 90}, {95, 0, 90}};    /* 快速抖 */
+const Step dThink[] = {{-55, 0, 200}, {55, 0, 200}};                             /* 歪头 */
+const Step dConfused[] = {{-80, 0, 130}, {80, 0, 130}, {-80, 0, 130}, {80, 0, 130}}; /* 左右看 */
+const Step dNod[] = {{0, 48, 120}, {0, -48, 120}, {0, 48, 120}, {0, -48, 120}};      /* 连点两下 */
+const Step dShy[] = {{-45, 0, 220}, {45, 0, 220}}; /* 害羞扭一下 */
+const Step dLookAround[] = {
+    {-90, 0, 260}, {90, 0, 260}, {-90, 0, 260}, {90, 0, 260}}; /* 环顾四周 */
 
 struct DecorPreset {
     const char* name;
@@ -112,6 +165,7 @@ const DecorPreset kDecors[] = {
 
 /* 节流：服务端一句话里可能连发几个 emotion，太频繁车会一直抖 */
 constexpr int64_t kDecorIntervalMs = 800;
+int64_t g_last_decor_ms = 0;  // Protected by g_control_mu.
 
 /* 情绪小动作：照 HandleMotorActionForEmotion —— 车"点头/缩一下"配合表情 */
 const Step kHappy[]     = {{0, 55, 180}};
@@ -127,30 +181,34 @@ struct Preset {
 };
 
 const Preset kPresets[] = {
-    {"forward",        kForward,   1},
-    {"backward",       kBackward,  1},
-    {"turn_left",      kTurnLeft,  1},
-    {"left",           kTurnLeft,  1},
-    {"turn_right",     kTurnRight, 1},
-    {"right",          kTurnRight, 1},
-    {"spin_left",      kSpinLeft,  1},
-    {"spin_right",     kSpinRight, 1},
-    {"spin_around",    kSpinLeft,  1},   /* 掉头：给足时长才转得成圈 */
-    {"quick_forward",  kQuickFwd,  1},
-    {"quick_backward", kQuickBwd,  1},
-    {"wiggle",         kWiggle,    4},
-    {"stop",           kStop,      1},
-    {"wake_up",        kHappy,     1},
-    {"happy",          kHappy,     1},
-    {"loving",         kHappy,     1},
-    {"excited",        kExcited,   3},
-    {"sad",            kSad,       1},
-    {"angry",          kAngry,     2},
-    {"surprised",      kAngry,     2},
-    {"confused",       kConfused,  2},
-    {"thinking",       kStop,      1},   /* 只换表情，车不动 */
-    {"listening",      kStop,      1},
-    {"speaking",       kStop,      1},
+    {"forward", kForward, 1},
+    {"backward", kBackward, 1},
+    {"turn_left", kTurnLeft, 1},
+    {"left", kTurnLeft, 1},
+    {"turn_right", kTurnRight, 1},
+    {"right", kTurnRight, 1},
+    {"spin_left", kSpinLeft, 1},
+    {"spin_right", kSpinRight, 1},
+    {"spin_around", kSpinLeft, 1}, /* 掉头：给足时长才转得成圈 */
+    {"quick_forward", kQuickFwd, 1},
+    {"quick_backward", kQuickBwd, 1},
+    {"left_wheel_forward", kLeftWheelForward, 1},
+    {"left_wheel_backward", kLeftWheelBackward, 1},
+    {"right_wheel_forward", kRightWheelForward, 1},
+    {"right_wheel_backward", kRightWheelBackward, 1},
+    {"wiggle", kWiggle, 4},
+    {"stop", kStop, 1},
+    {"wake_up", kHappy, 1},
+    {"happy", kHappy, 1},
+    {"loving", kHappy, 1},
+    {"excited", kExcited, 3},
+    {"sad", kSad, 1},
+    {"angry", kAngry, 2},
+    {"surprised", kAngry, 2},
+    {"confused", kConfused, 2},
+    {"thinking", kStop, 1}, /* 只换表情，车不动 */
+    {"listening", kStop, 1},
+    {"speaking", kStop, 1},
 };
 
 /* ── 装饰动作：让眼睛/表情跟着动作走（设备端自己做，不依赖大模型）── */
@@ -163,31 +221,90 @@ void ApplyDeco(const char* name, uint32_t total_ms) {
     d->CarDriveAction(name, hold);
 }
 
+bool SendStep(const Step& step) {
+    if (step.nod_deg != 0 || step.shake_deg != 0) {
+        return EspNowLink::Get().SendCmdHead(
+            step.steer, step.throttle, step.ms, step.nod_deg ? step.nod_deg : 90,
+            step.shake_deg ? step.shake_deg : 90, car_action::kHeadSpeedPct, step.src);
+    }
+    return EspNowLink::Get().Send(step.steer, step.throttle, step.ms, step.src);
+}
+
 void Worker(void*) {
     for (;;) {
         Job job;
-        if (xQueueReceive(g_q, &job, portMAX_DELAY) != pdTRUE) continue;
+        if (xQueueReceive(g_q, &job, portMAX_DELAY) != pdTRUE)
+            continue;
 
         for (int i = 0; i < job.count; ++i) {
-            if (g_abort) break;
-            if (uxQueueMessagesWaiting(g_q) > 0) break;   /* 新任务抢占，别拖旧尾巴 */
+            int64_t deadline_us = 0;
+            {
+                // Serialize check/send with Stop so a cancelled job cannot restart the wheels.
+                std::lock_guard<std::mutex> lock(g_control_mu);
+                if (job.generation != g_generation.load())
+                    break;
+                deadline_us = esp_timer_get_time() + static_cast<int64_t>(job.steps[i].ms) * 1000;
+                if (!SendStep(job.steps[i])) {
+                    ESP_LOGW(TAG, "动作发送失败，停止当前序列");
+                    EspNowLink::Get().Send(0, 0, 0);
+                    break;
+                }
+                if (job.steps[i].steer != 0 || job.steps[i].throttle != 0) {
+                    g_last_drive_ms = esp_timer_get_time() / 1000;
+                }
+            }
 
-            EspNowLink::Get().Send(job.steps[i].steer, job.steps[i].throttle, job.steps[i].ms);
-
-            /* 20ms 一片地等：急停要能立刻断掉，不能一口气 vTaskDelay(5000) */
-            uint32_t waited = 0;
-            while (waited < job.steps[i].ms) {
-                vTaskDelay(pdMS_TO_TICKS(20));
-                waited += 20;
-                if (g_abort || uxQueueMessagesWaiting(g_q) > 0) break;
+            // Include send time in the step duration; check cancellation at most every 20 ms.
+            while (job.generation == g_generation.load()) {
+                const int64_t remaining_us = deadline_us - esp_timer_get_time();
+                if (remaining_us <= 0)
+                    break;
+                const int wait_ms = remaining_us > 20000 ? 20 : (remaining_us + 999) / 1000;
+                const TickType_t ticks = (wait_ms + portTICK_PERIOD_MS - 1) / portTICK_PERIOD_MS;
+                vTaskDelay(ticks);
             }
         }
 
-        if (g_abort) {
-            EspNowLink::Get().Send(0, 0, 0);
-            g_abort = false;
+        std::lock_guard<std::mutex> lock(g_control_mu);
+        if (job.generation == g_generation.load()) {
+            // 线性动作结束时停车并释放 src=2，取消后的旧任务不能覆盖新指令。
+            if (job.steps[job.count - 1].src == 2 && !EspNowLink::Get().Send(0, 0, 0, 0)) {
+                ESP_LOGW(TAG, "线性动作结束停车包发送失败");
+            }
+            g_busy = false;
         }
-        g_busy = (uxQueueMessagesWaiting(g_q) > 0);
+    }
+}
+
+/* 头部小动作（主机侧）：车在动的期间每 4~9 秒发一个小幅绝对头姿。
+   幅度和从机本地那套 kRand* 一致（nod 78~110 / shake 62~118），
+   所以"从主机发"和"从机自己动"手感相同；车停 1.5 秒后自动不再发。 */
+void FidgetLoop(void*) {
+    int64_t next_ms = 0;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(500));
+        std::lock_guard<std::mutex> lock(g_control_mu);
+        if (!g_fidget || g_busy || ManualActiveLocked() || ExploreActiveLocked()) {
+            next_ms = 0;
+            continue;
+        }
+        const int64_t now = esp_timer_get_time() / 1000;
+        if (g_last_drive_ms == 0 || now - g_last_drive_ms > 1500) {
+            next_ms = 0; /* 车停了：下次动起来重新等 4~9 秒 */
+            continue;
+        }
+        if (next_ms == 0) {
+            next_ms = now + 4000 + (int64_t)(esp_random() % 5000);
+            continue;
+        }
+        if (now < next_ms) {
+            continue;
+        }
+        next_ms = now + 4000 + (int64_t)(esp_random() % 5000);
+        static const uint8_t kPoses[6][2] = {{78, 72},  {78, 108}, {100, 78},
+                                             {110, 90}, {90, 118}, {90, 62}};
+        const uint8_t* p = kPoses[esp_random() % 6];
+        EspNowLink::Get().SendHead(4, 1, car_action::kHeadSpeedPct, p[0], p[1]);
     }
 }
 
@@ -197,8 +314,15 @@ void EnsureTask() {
     }
     if (g_task == nullptr && g_q != nullptr) {
         if (xTaskCreate(Worker, "car_action", kTaskStack, nullptr, 3, &g_task) != pdPASS) {
-            ESP_LOGE(TAG, "动作任务创建失败，动作退化为单步直发");
+            ESP_LOGE(TAG, "动作任务创建失败，拒绝执行序列");
             g_task = nullptr;
+        }
+    }
+    if (g_fidget && g_fidget_task == nullptr) {
+        if (xTaskCreate(FidgetLoop, "car_fidget", kFidgetStack, nullptr, 2, &g_fidget_task) !=
+            pdPASS) {
+            g_fidget_task = nullptr;
+            ESP_LOGE(TAG, "头部小动作任务创建失败");
         }
     }
 }
@@ -220,22 +344,28 @@ const char* DecoFromStep(const Step& s) {
     return "stop";
 }
 
-bool Submit(Job& job, const char* deco) {
-    EnsureTask();
-    if (g_q == nullptr || g_task == nullptr) {
-        /* 兜底：没有任务就只发第一段，至少能动 */
-        if (job.count > 0) {
-            EspNowLink::Get().Send(job.steps[0].steer, job.steps[0].throttle, job.steps[0].ms);
-        }
-        ApplyDeco(deco, TotalMs(job));
-        return true;
+bool Submit(Job& job, const char* deco, bool only_if_idle = false) {
+    {
+        std::lock_guard<std::mutex> lock(g_control_mu);
+        const int64_t now = esp_timer_get_time() / 1000;
+        if (only_if_idle && (g_busy || ManualActiveLocked() || ExploreActiveLocked() ||
+                             (g_last_decor_ms != 0 && now - g_last_decor_ms < kDecorIntervalMs)))
+            return false;
+        EnsureTask();
+        if (g_q == nullptr || g_task == nullptr)
+            return false;
+        if (!only_if_idle && !StopExploreLocked())
+            return false;
+        job.generation = ++g_generation;
+        g_manual_until_ms = 0;
+        g_busy = true;
+        xQueueOverwrite(g_q, &job);
+        if (only_if_idle)
+            g_last_decor_ms = now;
     }
-    g_abort = false;
-    g_busy = true;
-    xQueueOverwrite(g_q, &job);
     ApplyDeco(deco, TotalMs(job));
-    ESP_LOGI(TAG, "动作 %s：%d 段 / %u ms", deco != nullptr ? deco : "(装饰)",
-             (int)job.count, (unsigned)TotalMs(job));
+    ESP_LOGI(TAG, "动作 %s：%d 段 / %u ms", deco != nullptr ? deco : "(装饰)", (int)job.count,
+             (unsigned)TotalMs(job));
     return true;
 }
 
@@ -244,6 +374,15 @@ bool BuildDance(Job& job, int duration_ms) {
     static const int kSteer[4] = {0, -100, 100, 0};
     static const int kThr[4]   = {70, 0, 0, -60};
     static const int kMs[4]    = {300, 250, 250, 300};
+    /* 2026-11-18 晚（用户要求「跳舞时把舵机动作也加上」）：
+       头部跟着节奏走，幅度控制在 ±36°（约 0.3 秒走完，跟得上 250~300ms 的节拍）：
+         前进 → 抬头看前方（78）
+         左转 → 头往左甩（shake 126）
+         右转 → 头往右甩（shake 54）
+         后退 → 低头（112）
+       角度约定：nod>90 低头、shake>90 往左。 */
+    static const int kNod[4] = {78, 90, 90, 112};
+    static const int kShake[4] = {90, 126, 54, 90};
 
     uint32_t target = (duration_ms <= 0) ? 1100u : (uint32_t)duration_ms;
     if (target > 15000u) target = 15000u;
@@ -258,11 +397,28 @@ bool BuildDance(Job& job, int duration_ms) {
         job.steps[job.count].steer = (int8_t)kSteer[idx & 3];
         job.steps[job.count].throttle = (int8_t)kThr[idx & 3];
         job.steps[job.count].ms = (uint16_t)ms;
+        job.steps[job.count].nod_deg = (uint8_t)kNod[idx & 3];
+        job.steps[job.count].shake_deg = (uint8_t)kShake[idx & 3];
         job.count++;
         acc += ms;
         ++idx;
     }
     return job.count > 0;
+}
+
+void BuildZombie(Job& job, int duration_ms) {
+    // 每轮各转 0.5 秒；完整左右周期 1 秒，默认总时长仍为 6 秒。
+    int cycles = duration_ms <= 0 ? 6 : duration_ms / 1000;
+    if (cycles < 1)
+        cycles = 1;
+    if (cycles > 10)
+        cycles = 10;
+    for (int i = 0; i < cycles; ++i) {
+        job.steps[job.count++] = {35, 35, 500, 120, 126, 2};  // Left wheel, look left.
+        job.steps[job.count++] = {-35, 35, 500, 120, 54, 2};  // Right wheel, look right.
+    }
+    // Release synchronized control after stopping so normal state poses can resume.
+    job.steps[job.count++] = {0, 0, 0, 120, 90, 0};
 }
 
 int ClampPct(int v) {
@@ -283,6 +439,11 @@ bool Run(const char* name, int duration_ms) {
     if (strcmp(name, "dance") == 0) {
         if (!BuildDance(job, duration_ms)) return false;
         return Submit(job, "dance");
+    }
+
+    if (strcmp(name, "zombie") == 0) {
+        BuildZombie(job, duration_ms);
+        return Submit(job, "zombie");
     }
 
     const Preset* found = nullptr;
@@ -311,7 +472,7 @@ bool Run(const char* name, int duration_ms) {
     return Submit(job, name);
 }
 
-bool RunSequence(const char* steps) {
+bool RunSequence(const char* steps, bool linear) {
     if (steps == nullptr || steps[0] == '\0') return false;
 
     Job job = {};
@@ -323,6 +484,7 @@ bool RunSequence(const char* steps) {
         job.steps[job.count].steer = (int8_t)ClampPct(s);
         job.steps[job.count].throttle = (int8_t)ClampPct(t);
         job.steps[job.count].ms = (uint16_t)ms;
+        job.steps[job.count].src = linear ? 2 : 0;
         job.count++;
         p += n;
         while (*p == ' ') ++p;
@@ -357,10 +519,6 @@ void Decor(const char* kind) {
         return;
     }
 
-    static int64_t last_ms = 0;
-    const int64_t now = esp_timer_get_time() / 1000;
-    if (last_ms != 0 && now - last_ms < kDecorIntervalMs) return;
-
     const DecorPreset* found = nullptr;
     for (size_t i = 0; i < sizeof(kDecors) / sizeof(kDecors[0]); ++i) {
         if (strcmp(kDecors[i].name, kind) == 0) {
@@ -374,20 +532,81 @@ void Decor(const char* kind) {
     job.count = found->count;
     for (int i = 0; i < found->count; ++i) job.steps[i] = found->steps[i];
 
-    last_ms = now;
-    Submit(job, nullptr);   /* nullptr = 不动屏幕表情，表情由情绪/动作管线管 */
+    if (!Submit(job, nullptr, true))
+        return;
     ESP_LOGI(TAG, "装饰动作 %s：%u ms", kind, (unsigned)TotalMs(job));
 }
 
+bool Explore(int action, int speed_pct, int duration_s) {
+    std::lock_guard<std::mutex> lock(g_control_mu);
+    PrepareManualLocked(0, 0, 0);
+    g_last_drive_ms = 0;
+    if (duration_s <= 0)
+        duration_s = 120;
+    if (duration_s > 3600)
+        duration_s = 3600;
+    // A failed burst may still have delivered its first packet; retain the bounded guard.
+    if (action != 0)
+        g_explore_until_ms = esp_timer_get_time() / 1000 + static_cast<int64_t>(duration_s) * 1000;
+    const bool sent = EspNowLink::Get().SendExplore(action, speed_pct, duration_s);
+    if (action == 0 && sent)
+        g_explore_until_ms = 0;
+    return sent;
+}
+
+bool SendManual(int steer, int throttle, uint16_t ms) {
+    std::lock_guard<std::mutex> lock(g_control_mu);
+    PrepareManualLocked(steer, throttle, ms);
+    const bool moving = steer != 0 || throttle != 0;
+    const bool explore_stopped = moving || StopExploreLocked();
+    g_last_drive_ms = moving ? esp_timer_get_time() / 1000 : 0;
+    const bool sent = EspNowLink::Get().Send(steer, throttle, ms, 1);
+    if (moving && sent)
+        g_explore_until_ms = 0;
+    if (!sent)
+        g_manual_until_ms = 0;
+    return explore_stopped && sent;
+}
+
+bool SendManualCmdHead(int steer, int throttle, uint16_t ms, int nod_deg, int shake_deg,
+                       int speed_pct) {
+    std::lock_guard<std::mutex> lock(g_control_mu);
+    PrepareManualLocked(steer, throttle, ms);
+    const bool moving = steer != 0 || throttle != 0;
+    const bool explore_stopped = moving || StopExploreLocked();
+    g_last_drive_ms = moving ? esp_timer_get_time() / 1000 : 0;
+    const bool sent =
+        EspNowLink::Get().SendCmdHead(steer, throttle, ms, nod_deg, shake_deg, speed_pct, 1);
+    if (moving && sent)
+        g_explore_until_ms = 0;
+    if (!sent)
+        g_manual_until_ms = 0;
+    return explore_stopped && sent;
+}
+
 void Stop() {
-    g_abort = true;
-    g_busy = false;
-    EspNowLink::Get().Send(0, 0, 0);   /* 不等任务，立刻断电 */
+    {
+        std::lock_guard<std::mutex> lock(g_control_mu);
+        PrepareManualLocked(0, 0, 0);
+        g_last_drive_ms = 0;
+        if (!StopExploreLocked())
+            ESP_LOGW(TAG, "探索停止包发送失败");
+        EspNowLink::Get().Send(0, 0, 0);
+    }
     if (auto* d = DafeiyuDisplay::Instance()) {
         d->CarDriveAction("stop", 800);
     }
 }
 
 bool Busy() { return g_busy; }
+
+void SetFidgetEnabled(bool on) {
+    g_fidget = on;
+    if (on) {
+        std::lock_guard<std::mutex> lock(g_control_mu);
+        EnsureTask();
+    }
+    ESP_LOGI(TAG, "头部小动作（主机侧）：%s", on ? "开" : "关");
+}
 
 }  // namespace car_action

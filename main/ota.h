@@ -1,6 +1,7 @@
 #ifndef _OTA_H
 #define _OTA_H
 
+#include <ctime>
 #include <functional>
 #include <string>
 
@@ -30,6 +31,13 @@ public:
     const std::string& GetActivationMessage() const { return activation_message_; }
     const std::string& GetActivationCode() const { return activation_code_; }
     std::string GetCheckVersionUrl();
+
+    /* ── SH 远程唤醒（2026-11-20）─────────────────────────────────────────
+       平台签名要的是真实 UTC 时间戳。本工程 CheckVersion() 里 settimeofday()
+       存的就是真 UTC（时区只通过 TZ 环境变量表达），所以 GetUtcTime() 直接
+       返回 time()；平台下发的时区偏移单独记下来，供上报 / 展示使用。 */
+    static time_t GetUtcTime();
+    static int GetTimezoneOffsetMinutes();
 
 private:
     std::string activation_message_;

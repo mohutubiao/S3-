@@ -35,6 +35,17 @@ void Display::SetChatMessage(const char* role, const char* content) {
     ESP_LOGW(TAG, "     %s", content);
 }
 
+void Display::SetActivationCode(const std::string& code, const std::string& message) {
+    std::string content = message;
+    if (!code.empty() && content.find(code) == std::string::npos) {
+        if (!content.empty()) {
+            content += '\n';
+        }
+        content += code;
+    }
+    SetChatMessage("system", content.c_str());
+}
+
 void Display::ClearChatMessages() {
     // Default empty implementation, override in subclasses if needed
 }

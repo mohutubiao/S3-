@@ -65,4 +65,10 @@
 
 #define XCLK_FREQ_HZ 24000000
 
+/* 和风天气：与 1.54 版共用当前城市和凭据。 */
+#define WEATHER_API_HOST  "p94ewudxdf.re.qweatherapi.com"
+#define WEATHER_API_KEY   ""
+#define WEATHER_LAT       43.83
+#define WEATHER_LON       126.55
+
 #endif // _BOARD_CONFIG_H_

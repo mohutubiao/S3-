@@ -234,6 +234,12 @@ void WifiBoard::StartNetwork() {
     // 「明明活着却按老地址连不上」，还会让人误以为是重启死机。
     // 2026-11-15 修：原来在这里直接设置，但 netif 还没建（WifiStation::Start 里才建），
     // 一直静默失败走 DHCP。改成轮询任务 + STA_CONNECTED 兜底，见文件头注释。
+    //
+    // 2026-11-17 按用户要求**改回动态 IP（DHCP）**，整段停用、代码原位保留：
+    //   实测静态 IP 192.168.1.50 下出现过 WiFi reason:8 掉线、rssi 在 -40~-58 间
+    //   大幅波动、TLS 握手 NET_RECV_FAILED，需要先排除静态 IP/ARP 冲突这条线。
+    //   恢复办法：把下面的 #if 0 改成 #if 1。
+#if 0
     {
         static bool static_ip_hooked = false;
         if (!static_ip_hooked) {
@@ -243,6 +249,7 @@ void WifiBoard::StartNetwork() {
             xTaskCreate(StaticIpPollTask, "static_ip", 3072, nullptr, 5, nullptr);
         }
     }
+#endif
 
     // Try to connect or enter config mode
     TryWifiConnect();

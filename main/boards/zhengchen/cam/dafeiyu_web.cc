@@ -1,17 +1,22 @@
 #include "dafeiyu_web.h"
 
-#include "cam_stream.h"      // 81 端口图传（MJPEG）：网页点「图传」时才启动
-#include "application.h"     // 图传模式要停小智：SetDeviceState / AudioService
-#include "audio/audio_service.h"   // EnableWakeWordDetection / EnableVoiceProcessing
+#include "application.h"          // 图传模式要停小智：SetDeviceState / AudioService
+#include "audio/audio_service.h"  // EnableWakeWordDetection / EnableVoiceProcessing
+#include "board.h"                // IP 自动定位要出网（GetNetwork()->CreateHttp）
+#include "cam_stream.h"           // 81 端口图传（MJPEG）：网页点「图传」时才启动
+#include "car_action.h"
+#include "chat_log.h"  // 2026-11-20 打字聊天：/api/chat 读取对话记录
 #include "dafeiyu_display.h"
-#include "pet_themes.h"      // PET_THEME_N / pet_theme_name：/api/state 的主题名列表
 #include "dafeiyu_storage.h"
+#include "diag_log.h"        // 2026-11-20 网页取日志：/api/log
+#include "esp_now_link.h"    // 小车模式遥控：/api/car（ESP-NOW 发给 C3 从机）
+#include "pet_themes.h"      // PET_THEME_N / pet_theme_name：/api/state 的主题名列表
+#include "reminder.h"        // 2026-11-20 定时提醒：/api/timer
+#include "settings.h"        // 位置存 NVS（namespace "location"）
+#include "wake_word_models.h"  // 唤醒词选择：/api/wakeword
+#include "wifi_manager.h"      // 2026-11-13：80 被配网 AP 占用时停配置 AP 再重试
 #include "ws2812_led.h"     // 板载彩灯：/api/led
-#include "esp_now_link.h"   // 小车模式遥控：/api/car（ESP-NOW 发给 C3 从机）
-#include "wake_word_models.h"   // 唤醒词选择：/api/wakeword
-#include "board.h"          // IP 自动定位要出网（GetNetwork()->CreateHttp）
-#include "settings.h"       // 位置存 NVS（namespace "location"）
-#include "wifi_manager.h"   // 2026-11-13：80 被配网 AP 占用时停配置 AP 再重试
+#include "wx_scene.h"       // 2026-11-17 天气时钟状态预览：/api/wxdebug
 
 #include <esp_heap_caps.h>
 #include <esp_http_server.h>
@@ -20,17 +25,22 @@
 #include <esp_ota_ops.h>   // 进游戏机：切启动槽
 #include <esp_partition.h> // 找 ota_1 分区
 #include <esp_system.h>    // esp_restart
+#include <esp_timer.h>
+#include <cJSON.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h> // vTaskDelay
+#include <lwip/sockets.h>  // 2026-11-18 TCP_NODELAY：关 Nagle，压掉每个响应的 40~50ms
 #include <nvs.h>
-#include <cJSON.h>
 
-/* 2026-11-10 用户定案：LCD 颜色参数在板级修死（invert=1 + BGR=1，POR 实测），
+/* LCD 颜色参数在板级固定为 invert=1 + BGR=0，见 LCD 反色问题说明。
    不再提供网页开关 —— 网页调出来的错值存进 NVS 曾反复造成红蓝反色。 */
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>  // /api/wxstate：按当前时刻算季节/日照
+#include <mutex>
 #include <string>
 
 #define TAG "DafeiyuWeb"
@@ -44,6 +54,28 @@ constexpr const char* kKeyVersion = "ver";
 
 UiConfig g_config;
 uint32_t g_version = 1;
+std::atomic<uint32_t> s_cam_mode_generation{0};
+std::mutex s_cam_mode_mutex;
+
+void RestoreAfterCam(uint32_t generation) {
+    Application::GetInstance().Schedule([generation]() {
+        // 新的启停事务会负责自身的音频状态；主循环不等正在断开音频的事务锁。
+        std::unique_lock<std::mutex> lock(s_cam_mode_mutex, std::try_to_lock);
+        if (!lock.owns_lock() || s_cam_mode_generation.load() != generation || CamStreamRunning()) {
+            return;
+        }
+        auto* disp = DafeiyuDisplay::Instance();
+        if (disp != nullptr) {
+            disp->SetCarFaceOnly(false);
+        }
+        auto& app = Application::GetInstance();
+        app.SetDeviceState(kDeviceStateIdle);
+        auto& audio = app.GetAudioService();
+        audio.EnableVoiceProcessing(false);
+        audio.EnableWakeWordDetection(true);
+        ESP_LOGW(TAG, "图传模式：小智已恢复");
+    });
+}
 
 void LoadConfig() {
     nvs_handle_t handle;
@@ -96,7 +128,7 @@ void SaveConfig(const UiConfig& config) {
 namespace {
 constexpr const char* kStandbyNs = "screen";
 int g_standby_min = -1;   // -1 = 还没从 NVS 读过
-}
+}  // namespace
 
 int StandbyMinutes() {
     if (g_standby_min < 0) {
@@ -124,10 +156,17 @@ namespace {
 // ---------------------------------------------------------------- 控制页面
 const char* kPage = R"HTML(<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>大肥鱼养成</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>控制台</title>
 <style>
 *{box-sizing:border-box}
+/* 2026-11-20 用户要求：手机网页上「双击放大」「长按出复制/选择菜单」都关掉。
+   touch-action:manipulation 禁双击缩放（摇杆 canvas 另写 touch-action:none，
+   它要的是不滚动），user-select/touch-callout 禁长按选字与系统菜单。
+   输入框/文本域单独放开，否则打字聊天没法选字。 */
+html,body{-webkit-text-size-adjust:100%;touch-action:manipulation;
+  -webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+input,textarea{-webkit-user-select:text;user-select:text}
 body{margin:0;padding:16px;background:#12141c;color:#e8ecf5;font:15px/1.5 system-ui,-apple-system,"Microsoft YaHei",sans-serif}
 h1{font-size:20px;margin:0 0 4px}
 .card{background:#1b1f2b;border:1px solid #2a3348;border-radius:12px;padding:14px;margin:12px 0}
@@ -163,6 +202,18 @@ input[type=color]{width:46px;height:34px;border:0;background:none;padding:0}
   background:radial-gradient(circle at 50% 50%,#232a3a,#171b26);border:1px solid #2a3348;touch-action:none}
 #knob{position:absolute;left:50%;top:50%;width:64px;height:64px;margin:-32px 0 0 -32px;border-radius:50%;
   background:#3d5afe;box-shadow:0 4px 14px rgba(61,90,254,.5)}
+/* 2026-11-18 头部摇杆：和车身摇杆同一套样式，换成琥珀色以区分 */
+#hpad{position:relative;width:100%;max-width:220px;aspect-ratio:1/1;margin:10px auto;border-radius:50%;
+  background:radial-gradient(circle at 50% 50%,#2a2434,#171b26);border:1px solid #3a2f48;touch-action:none}
+#hknob{position:absolute;left:50%;top:50%;width:56px;height:56px;margin:-28px 0 0 -28px;border-radius:50%;
+  background:#ffb038;box-shadow:0 4px 14px rgba(255,176,56,.45)}
+#hpad .cross{position:absolute;left:50%;top:8%;bottom:8%;width:1px;background:#3a2f48}
+#hpad .cross.h{left:8%;right:8%;top:50%;bottom:auto;width:auto;height:1px}
+/* 2026-11-18 双摇杆并排：左走路、右摆头，两个圆边缘相切，方便两只手同时按 */
+.padrow{display:grid;grid-template-columns:1fr 1fr;gap:0;margin:6px 0 8px}
+.padcell{min-width:0}
+.padlab{text-align:center;font-size:12px;color:#8a93a8;margin-bottom:4px}
+.padrow #pad,.padrow #hpad{width:100%;max-width:none;margin:0}
 .dirpad{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;max-width:280px;margin:0 auto}
 .dirpad button{padding:14px 0}
 .dirpad .sp{visibility:hidden}
@@ -194,19 +245,36 @@ input[type=color]{width:46px;height:34px;border:0;background:none;padding:0}
     <button data-page="ctrl"><span class="ico">🎮</span>遥控控制<span class="sub">摇杆 / 方向键</span></button>
     <button id="homeCam"><span class="ico">📷</span>图传遥控<span class="sub">视频 + 摇杆</span></button>
     <button data-page="setup"><span class="ico">⚙️</span>设置<span class="sub">屏幕 / 灯 / 唤醒词</span></button>
-    <button id="homeExitCar"><span class="ico">🚪</span>退出小车模式<span class="sub">回正常模式</span></button>
+    <!-- 2026-11-20 用户要求：这个「对话」是进页面的按钮，不再点一下就叫醒 AI -->
+    <button data-page="chat"><span class="ico">💬</span>对话<span class="sub">打字聊天 / 定时提醒</span></button>
   </div>
   <div class="hint">图传页需要在设备上进入小车模式后使用；摇杆直接走 ESP-NOW 发给 C3 从机。</div>
 </div>
 
 <!-- ── 控制页：摇杆 + 方向键 + 电机设置 ── -->
 <div class="page" id="pg-ctrl">
+  <!-- 2026-11-18 双摇杆并排：左=走路（松手停），右=头部角度（松手保持）。
+       两个圆贴着放，左右手可以同时操作，互不抢指针。 -->
   <div class="card">
-    <b>摇杆</b>
-    <div id="pad"><div id="knob"></div></div>
+    <b>双摇杆</b>
+    <div class="padrow">
+      <div class="padcell">
+        <div class="padlab">走路</div>
+        <div id="pad"><div id="knob"></div></div>
+      </div>
+      <div class="padcell">
+        <div class="padlab">头部</div>
+        <div id="hpad">
+          <div class="cross"></div><div class="cross h"></div><div id="hknob"></div>
+        </div>
+      </div>
+    </div>
     <div class="row"><span class="lbl">steer</span><span class="val" id="jS">0</span>
       <span class="lbl">thr</span><span class="val" id="jT">0</span></div>
-    <div class="hint">按住拖动即走，松手立即停车（40ms 一帧，尾部补发 0）。</div>
+    <div class="row"><span class="lbl">点头</span><span class="val" id="hN">90</span>
+      <span class="lbl">摇头</span><span class="val" id="hK">90</span></div>
+    <div class="hint">左圆走路，松手立刻停；右圆摆头（上=抬头，左右=左右看），
+      <b>松手自动回中</b>。两圆并排，可以边走边摆头。</div>
   </div>
   <div class="card">
     <b>方向键</b>
@@ -242,7 +310,130 @@ input[type=color]{width:46px;height:34px;border:0;background:none;padding:0}
     单轮反相（inv_l / inv_r）<b>没法在主机做</b> —— 从机的差速混控里 steer 只走一次 expo 曲线，
     用 steer 去扛单轮反相会让速度失真，必须改从机固件。存在浏览器里，换手机/清缓存会丢。</div>
   </div>
+
+  <!-- 2026-11-18 用户要求：距离传感器设置从「设置页」挪到遥控页（调阈值时车就在手边） -->
+  <div class="card">
+    <b>距离保护（GY-530）</b>
+    <div class="row"><label style="flex:1"><input type="checkbox" id="disten"> 开启防碰撞 / 防跌落</label></div>
+    <div class="row"><span class="lbl">碰撞距离</span>
+      <input type="number" id="distobs" min="3" max="200" step="1" value="6" style="width:80px">
+      <span class="lbl">厘米（小于等于就停车）</span></div>
+    <div class="row"><span class="lbl">跌落距离</span>
+      <input type="number" id="distfall" min="8" max="800" step="1" value="45" style="width:80px">
+      <span class="lbl">厘米（大于等于就停车）</span></div>
+    <div class="chips"><button id="distset">保存并下发</button></div>
+    <div class="hint" id="distlive" style="color:#8ad;font-weight:600">读取中…</div>
+    <div class="hint" id="distmsg">激光测距装在从机上（SCL=GPIO2 / SDA=GPIO10），
+    保存后通过 ESP-NOW 立即下发，并存在从机 NVS 里，断电不丢。</div>
+  </div>
+
+  <!-- 2026-11-18 头部双舵机：动作在 C3 从机本地执行（点头 GPIO6 / 摇头 GPIO7）。
+       摇杆已并入上面「双摇杆」卡片；这里只留速度 + 几个快捷动作。
+       装饰动作（张望/歪头）由从机在行进中自己随机触发，不需要手动点。 -->
+  <div class="card">
+    <b>头部动作</b>
+    <div class="row"><span class="lbl">速度</span>
+      <input type="range" id="hspd" min="30" max="50" step="5" style="flex:1;margin:0 8px">
+      <span class="val" id="hspdv">40%</span></div>
+    <div class="chips">
+      <button class="ghost" data-head="1">点头 ×2</button>
+      <button class="ghost" data-head="2">摇头 ×2</button>
+      <button class="ghost" data-head="3">回中</button>
+      <button class="ghost" data-head="7">左看</button>
+      <button class="ghost" data-head="8">右看</button>
+      <button class="ghost" data-head="9">抬头</button>
+      <button class="ghost" data-head="10">低头</button>
+      <button class="ghost" data-head="15">歪头</button>
+      <button class="ghost" data-head="16">张望</button>
+      <button class="ghost" data-head="11">点头+左看</button>
+      <button class="ghost" data-head="12">点头+右看</button>
+    </div>
+    <div class="hint" id="headmsg">速度上限锁 50%（再快动作发硬）；动作带缓入缓出。
+    走路时从机会自己加随机小动作（张望 / 歪头 / 点头），不用手动点；摆头用上面的右圆。</div>
+  </div>
+
+  <!-- 2026-11-17 天气时钟效果预览：强制覆盖季节/天气/光照/月相，
+       不用等真实天气变化就能看全部渲染状态。只改背景，顶部文字仍是真实数据。 -->
+  <div class="card">
+    <b>天气时钟效果预览</b>
+    <div class="hint" id="wxnow">读取中…</div>
+    <div class="hint" style="margin:6px 0 2px">季节（背景插画）</div>
+    <div class="chips">
+      <button class="ghost" data-wxk="season" data-wxv="0">春</button>
+      <button class="ghost" data-wxk="season" data-wxv="1">夏</button>
+      <button class="ghost" data-wxk="season" data-wxv="2">秋</button>
+      <button class="ghost" data-wxk="season" data-wxv="3">冬</button>
+    </div>
+    <div class="hint" style="margin:6px 0 2px">天气（特效层）</div>
+    <div class="chips">
+      <button class="ghost" data-wxk="wx" data-wxv="0">晴</button>
+      <button class="ghost" data-wxk="wx" data-wxv="1">多云</button>
+      <button class="ghost" data-wxk="wx" data-wxv="2">雨</button>
+      <button class="ghost" data-wxk="wx" data-wxv="3">雪</button>
+      <button class="ghost" data-wxk="wx" data-wxv="4">雷</button>
+      <button class="ghost" data-wxk="wx" data-wxv="5">雾/霾</button>
+      <button class="ghost" data-wxk="wx" data-wxv="6">沙尘</button>
+      <button class="ghost" data-wxk="wx" data-wxv="7">极端</button>
+    </div>
+    <div class="hint" style="margin:6px 0 2px">光照（昼夜调色，0=全夜 100=全昼）</div>
+    <div class="chips">
+      <button class="ghost" data-wxk="sun" data-wxv="100">白天</button>
+      <button class="ghost" data-wxk="sun" data-wxv="40">黄昏</button>
+      <button class="ghost" data-wxk="sun" data-wxv="0">夜晚</button>
+    </div>
+    <div class="hint" style="margin:6px 0 2px">月相（自动切夜晚才看得见）</div>
+    <div class="chips">
+      <button class="ghost" data-wxk="moon" data-wxv="0">新月</button>
+      <button class="ghost" data-wxk="moon" data-wxv="1">娥眉月</button>
+      <button class="ghost" data-wxk="moon" data-wxv="2">上弦月</button>
+      <button class="ghost" data-wxk="moon" data-wxv="3">盈凸月</button>
+      <button class="ghost" data-wxk="moon" data-wxv="4">满月</button>
+      <button class="ghost" data-wxk="moon" data-wxv="5">亏凸月</button>
+      <button class="ghost" data-wxk="moon" data-wxv="6">下弦月</button>
+      <button class="ghost" data-wxk="moon" data-wxv="7">残月</button>
+    </div>
+    <div class="chips" style="margin-top:8px">
+      <button class="ghost" id="wxclear">清除全部覆盖</button>
+    </div>
+    <div class="hint" id="wxmsg">提示：按钮是「叠加」的，可以同时选季节+天气；再点同一个按钮取消该项。
+    设备需处于待机、时钟样式为「天气」，才能看到变化。顶部文字不受影响。</div>
+  </div>
 </div>
+
+<!-- ── 对话页（2026-11-20 用户要求）：主页「对话」按钮进这里，
+     打字聊天 + 定时提醒 都从设置页挪过来了 ── -->
+<div class="page" id="pg-chat">
+
+<div class="card">
+  <b>打字聊天</b>
+  <div class="hint" id="chatState" style="margin:0 0 8px">设备：—</div>
+  <div id="chatLog" style="max-height:240px;overflow-y:auto;padding:6px 2px;
+       background:#0e1118;border:1px solid #222b3d;border-radius:10px"></div>
+  <div class="row" style="margin-top:8px">
+    <input type="text" id="chatText" placeholder="打一句话，回车发送" maxlength="200" style="flex:1">
+    <button id="chatSend">发送</button></div>
+  <div class="chips"><button class="ghost" id="chatClear">清空记录</button></div>
+  <div class="hint">文字会当成「你说的话」交给 AI，它会直接开口回答（屏幕上也有字幕），
+  所以不用麦克风也能聊天。如果它正在说话，发送会先打断当前回答再处理你这句话。
+  记录只存在内存里，重启就清空。</div>
+</div>
+
+<div class="card">
+  <b>定时提醒</b>
+  <div class="row"><span class="lbl">时间</span>
+    <input type="time" id="rmt" value="07:30" style="width:120px">
+    <input type="text" id="rmtText" placeholder="如：该吃药了" maxlength="60" style="flex:1"></div>
+  <div class="chips"><button id="rmAdd">添加提醒</button></div>
+  <div class="hint">到点设备会自己醒来，把这句话交给 AI 说出来（所以 AI 会用自己的语气回你）。
+  每天重复，最多 8 条，断电不丢。正在说话或聆听时会等它结束再播，最多等 60 秒。
+  时间取自设备 NTP，改系统时间前先确认屏幕时钟是对的。</div>
+  <div id="rmList" style="margin-top:10px"></div>
+</div>
+
+<div class="chips" style="margin-top:4px">
+  <button class="ghost" data-page="home">← 返回主页</button>
+</div>
+</div><!-- /pg-chat -->
 
 <!-- ── 设置页：原有全部卡片 ── -->
 <div class="page" id="pg-setup">
@@ -282,8 +473,9 @@ input[type=color]{width:46px;height:34px;border:0;background:none;padding:0}
     <input type="number" id="standby" min="0" max="120" step="1" value="3" style="width:90px">
     <span style="color:#8a93a8">分钟</span>
     <button id="standbySet">保存</button></div>
-  <div class="hint" id="standbyMsg">待机（不在对话）超过这么多分钟，屏幕自动降到最暗省电，
-  一唤醒或按任意键立刻恢复。填 <b>0</b> = 关闭。默认 3 分钟，改完立即生效、不用重启。</div>
+  <div class="hint" id="standbyMsg">待机（不在对话）超过这么多分钟，屏幕先降到最暗；
+  <b>满 10 分钟直接熄屏（全黑）</b>进入省电，说话或按任意键立刻恢复。
+  填 <b>0</b> = 关闭。默认 3 分钟，改完立即生效、不用重启。</div>
 </div>
 
 <div class="card">
@@ -293,7 +485,7 @@ input[type=color]{width:46px;height:34px;border:0;background:none;padding:0}
     <button class="ghost" id="lcdPort">竖屏 240×320</button>
   </div>
   <div class="hint" id="lcdMsg">主题模式下可自由切换。切换会重启设备（两套分辨率必须重建
-  LVGL），几秒后本页自动回来。小车模式固定竖屏，想切先退出小车模式。</div>
+LVGL），几秒后本页自动回来。小车模式固定竖屏，该设置在小车模式下不可用。</div>
 </div>
 
 <div class="card">
@@ -352,27 +544,6 @@ input[type=color]{width:46px;height:34px;border:0;background:none;padding:0}
   拼音栏里填中文会让语音库崩溃、设备反复重启，所以保存时会被拦下来。</div>
 </div>
 
-<div class="card">
-  <b>距离保护（GY-530）</b>
-  <div class="row"><label style="flex:1"><input type="checkbox" id="disten"> 开启防碰撞 / 防跌落</label></div>
-  <div class="row"><span class="lbl">碰撞距离</span>
-    <input type="number" id="distobs" min="3" max="200" step="1" value="6" style="width:80px">
-    <span class="lbl">厘米（小于等于就停车）</span></div>
-  <div class="row"><span class="lbl">跌落距离</span>
-    <input type="number" id="distfall" min="8" max="800" step="1" value="45" style="width:80px">
-    <span class="lbl">厘米（大于等于就停车）</span></div>
-  <div class="chips"><button id="distset">保存并下发</button></div>
-  <div class="hint" id="distlive" style="color:#8ad;font-weight:600">读取中…</div>
-  <div class="hint" id="distmsg">激光测距装在从机上（SCL=GPIO2 / SDA=GPIO10），
-  保存后通过 ESP-NOW 立即下发，并存在从机 NVS 里，断电不丢。</div>
-</div>
-
-<div class="card">
-  <b>小车模式</b>
-  <div class="chips"><button id="carexit">退出小车模式</button></div>
-  <div class="hint">小车模式（竖屏大眼睛界面）出问题无法语音退出时的保底通道：
-  点击后重启回正常模式。切换需几秒，属正常现象。</div>
-</div>
 
 <div class="card">
   <b>音乐可视化（2026-11-05）</b>
@@ -387,11 +558,31 @@ input[type=color]{width:46px;height:34px;border:0;background:none;padding:0}
 <script>
 const $ = s => document.querySelector(s);
 
+/* ── 2026-11-18 遥控界面 → 屏幕表情 ──
+   进控制页要屏幕上只看表情；回主页/设置页恢复时钟。
+   设备侧 60 秒收不到保活会自动回时钟（关浏览器、锁屏也能兜住）。 */
+let faceOn = null;
+function faceOnly(on){
+  if (faceOn === on) return;
+  faceOn = on;
+  /* 用 GET：最简单的跨浏览器路径，不走 POST body / 预检，旧手机也能发出去 */
+  fetch('/api/face?on=' + (on ? 1 : 0)).catch(() => {});
+}
+setInterval(() => {
+  if (faceOn) fetch('/api/face?on=1').catch(() => {});
+}, 20000);
+
 /* ── 2026-11-11 分页：主页大按钮 / 控制 / 设置 ── */
 function showPage(name){
   document.querySelectorAll('.page').forEach(p => p.classList.toggle('on', p.id === 'pg-' + name));
   document.querySelectorAll('.nav button').forEach(b => b.classList.toggle('on', b.dataset.page === name));
   window.scrollTo(0, 0);
+  if (name !== 'ctrl') stopControls();
+  faceOnly(name === 'ctrl');
+  /* 2026-11-17：进控制页时刷一次天气时钟当前状态（预览卡的「设备当前」行） */
+  if (name === 'ctrl') wxNow();
+  /* 2026-11-20 对话页：进来立刻刷聊天记录 + 提醒列表，不用等 3 秒轮询 */
+  if (name === 'chat') { chatLoad(); rmLoad(); }
 }
 document.querySelectorAll('[data-page]').forEach(b => { b.onclick = () => showPage(b.dataset.page); });
 
@@ -438,7 +629,7 @@ async function distState(){
         + ' · 状态 ' + j.state;
       $('#distlive').style.color = '#8ad';
     } else {
-      $('#distlive').textContent = '从机离线（3 秒没收到遥测）';
+      $('#distlive').textContent = '从机离线（6 秒没收到从机的任何包）';
       $('#distlive').style.color = '#f77';
     }
 
@@ -519,7 +710,7 @@ async function homeLink(){
       dot.style.color = '#e74c3c';
       txt.textContent = '从机未连接';
       txt.style.color = '#e74c3c';
-      live.textContent = '从机没上电，或没和主机对上频（5 秒内没收到遥测）';
+      live.textContent = '从机没上电，或没和主机对上频（6 秒内没收到从机的任何包）';
     }
   }catch(e){}
 }
@@ -541,34 +732,71 @@ $('#vi').onchange = async () => {
 };
 viState();
 
-/* 摇杆/方向键统一出口：/api/car（ESP-NOW 发给 C3 从机）。
-   ms=500：从机 500ms 收不到新指令就自己停 —— 手机掉线/切后台不会飞车，
-   所以按住不动时靠 200ms 心跳续命（见下面的 keep 定时器）。 */
-let carLast = 0, carTimer = null, carPendS = 0, carPendT = 0;
-function carSendNow(s, t){
-  /* 2026-11-12：全局速度改由从机统一缩放（/api/speed 下发），
-     这里不能再乘系数，否则 30% × 80% 会双重缩放。 */
-  let S = s, T = t;
-  if (carSwp()) S = -S;
-  post('/api/car?steer=' + S + '&throttle=' + T + '&ms=500');
+/* ── 2026-11-18 摇杆/方向键统一出口：合并通道 /api/ctrl（ESP-NOW 发给 C3 从机）──
+   原来车身打 /api/car、头部打 /api/head，两根手指同时拖 = 两条 40ms 请求流
+   + 两套 200ms 保活，50+ 请求/秒。httpd 是单任务，请求一排队画面就卡。
+   现在统一成一条流：一次请求把「正在动的那几路」一起发。
+   - 只有 carActive（摇杆拖动中 / 方向键按住）才带 steer/thr，
+     否则会白下发停车指令，把从机正在做的动作打断。
+   - 只有 headActive（拖头中 / 松手归位后 1.5 秒内）才带 nod/shk，
+     否则从机的 a=4 手动窗口被无限续命，行车姿态永远接管不了头部。
+   - ms=500：从机 500ms 收不到新指令就自己停 —— 掉线/切后台不飞车，
+     所以按住不动时靠 200ms 心跳续命（ctrlKeep）。
+   - ctrlBusy：上一条没回来就跳过，只保证最后状态是新的
+     （跳过的由心跳补上），避免请求在 httpd 里越堆越多。
+     ⚠️ 2026-11-18 晚回滚：试过「pending 补发 + AbortController 超时」，
+     实测反而更卡（补发绕过节流形成连发、GET 又被缓存），用户拍板退回这版。 */
+let ctrlLast = 0, ctrlTimer = null, ctrlKeep = null, ctrlBusy = false;
+let carS = 0, carT = 0, carActive = false;
+/* 2026-11-18 用户定案：舵机速度上限锁 50%，默认 40 */
+let headN = 90, headK = 90, headSpd = 40, headActive = false;  /* headN/K = 已下发角度 */
+function ctrlKeepOn(){
+  if (!ctrlKeep) ctrlKeep = setInterval(() => { if (carActive || headActive) ctrlSendNow(); }, 200);
 }
-function carSend(s, t){
-  carPendS = s; carPendT = t;
+function ctrlKeepOff(){
+  if (ctrlKeep && !carActive && !headActive){ clearInterval(ctrlKeep); ctrlKeep = null; }
+}
+function ctrlSendNow(){
+  if (ctrlBusy) return;
+  const q = [];
+  if (carActive){
+    /* 2026-11-12：全局速度改由从机统一缩放（/api/speed 下发），这里不能乘系数 */
+    let S = carS;
+    if (carSwp()) S = -S;
+    q.push('steer=' + S, 'thr=' + carT, 'ms=500');
+  }
+  if (headActive) q.push('nod=' + headN, 'shk=' + headK, 's=' + headSpd);
+  if (!q.length) return;
+  ctrlBusy = true;
+  const done = () => { ctrlBusy = false; };
+  post('/api/ctrl?' + q.join('&')).then(done, done);
+}
+function ctrlSend(){
   const now = Date.now();
-  if (now - carLast >= 40){ carLast = now; carSendNow(s, t); return; }
-  if (!carTimer){
-    carTimer = setTimeout(() => { carTimer = null; carLast = Date.now(); carSendNow(carPendS, carPendT); }, 40);
+  if (now - ctrlLast >= 40){ ctrlLast = now; ctrlSendNow(); return; }
+  if (!ctrlTimer){
+    ctrlTimer = setTimeout(() => { ctrlTimer = null; ctrlLast = Date.now(); ctrlSendNow(); }, 40);
   }
 }
+function carSend(s, t){
+  carS = s; carT = t; carActive = true;
+  ctrlKeepOn();
+  ctrlSend();
+}
 function carHalt(){
-  if (carTimer){ clearTimeout(carTimer); carTimer = null; }
-  carLast = 0;
-  carSendNow(0, 0);
+  carS = 0; carT = 0; carActive = false;
+  if (ctrlTimer){ clearTimeout(ctrlTimer); ctrlTimer = null; }
+  ctrlLast = Date.now();
+  /* 停车这条不能因为 ctrlBusy 被跳过：直接发；头部在动就顺带续一条 */
+  const q = ['steer=0', 'thr=0', 'ms=500'];
+  if (headActive) q.push('nod=' + headN, 'shk=' + headK, 's=' + headSpd);
+  post('/api/ctrl?' + q.join('&'));
+  ctrlKeepOff();
 }
 
 /* ── 摇杆 ── */
 const pad = $('#pad'), knob = $('#knob');
-let jDrag = false, jS = 0, jT = 0, jKeep = null;
+let jDrag = false, jS = 0, jT = 0;
 function jKnob(dx, dy){ knob.style.left = 'calc(50% + ' + dx + 'px)'; knob.style.top = 'calc(50% + ' + dy + 'px)'; }
 function jMove(cx, cy){
   const r = pad.getBoundingClientRect();
@@ -584,20 +812,29 @@ function jMove(cx, cy){
 function jStop(){
   if (!jDrag) return;
   jDrag = false; jS = 0; jT = 0;
-  if (jKeep){ clearInterval(jKeep); jKeep = null; }
   jKnob(0, 0); $('#jS').textContent = 0; $('#jT').textContent = 0;
   carHalt();
 }
 pad.addEventListener('pointerdown', e => {
   e.preventDefault(); jDrag = true;
   pad.setPointerCapture(e.pointerId);
-  if (!jKeep) jKeep = setInterval(() => { if (jDrag) carSend(jS, jT); }, 200);
+  /* 心跳由 ctrlKeep 统一管，这里不再单开 200ms 定时器 */
   jMove(e.clientX, e.clientY);
 });
 pad.addEventListener('pointermove', e => { if (jDrag) jMove(e.clientX, e.clientY); });
 pad.addEventListener('pointerup', jStop);
 pad.addEventListener('pointercancel', jStop);
-document.addEventListener('visibilitychange', () => { if (document.hidden) jStop(); });
+function stopControls(){
+  const moving = carActive || jDrag;
+  document.querySelectorAll('.dirpad [data-act]').forEach(b => {
+    if (b._hold) { clearInterval(b._hold); b._hold = null; }
+  });
+  jStop();
+  if (moving) carHalt();
+  hRelease();
+}
+document.addEventListener('visibilitychange', () => { if (document.hidden) stopControls(); });
+window.addEventListener('blur', stopControls);
 
 /* ── 方向键（按住一直走，松手停） ── */
 const kDirVec = {forward:[0,80], backward:[0,-80], left:[-80,0], right:[80,0]};
@@ -609,6 +846,8 @@ document.querySelectorAll('.dirpad [data-act]').forEach(b => {
     const v = kDirVec[act];
     if (!v) return;
     carSend(v[0], v[1]);
+    /* ⚠️ 这条 interval 不能省：另一根手指松开车身摇杆时 carHalt 会把
+       carS/carT 清零，若不重发方向键就"按着不动了"。 */
     if (!b._hold) b._hold = setInterval(() => carSend(v[0], v[1]), 200);
   });
   const up = () => { if (b._hold){ clearInterval(b._hold); b._hold = null; } carHalt(); };
@@ -637,7 +876,6 @@ $('#homeCam').onclick = async () => {
   /* 页面走 80 口（/cam）：80 口永远在，页面一定能打开；视频/摇杆各走各的端口 */
   location.href = '/cam?spd=' + carSpd() + '&swp=' + (carSwp() ? 1 : 0);
 };
-$('#homeExitCar').onclick = () => $('#carexit').click();
 /* ── 屏幕视图（2026-11-06 用户要求）：主题/时钟/壁纸 + 样式选择 ── */
 const kClockStyleNames = ['极光','暖橙','青翠','极简'];
 /* 视图名：view 是类型，style 在主题下是主题 id、在时钟下是样式序号 */
@@ -713,23 +951,270 @@ $('#refresh').onclick = state;
 /* 2026-11-05 音乐可视化三开关：即时生效 + 自动保存 */
 $('#spec').onchange = () => post('/api/config?spec=' + ($('#spec').checked?1:0)).then(state);
 $('#dance').onchange = () => post('/api/config?dance=' + ($('#dance').checked?1:0)).then(state);
+
+/* ── 2026-11-18 头部双舵机：速度滑块 + 摇杆 + 动作按钮 ──
+   速度存 localStorage（和车身速度滑块一样，换手机/清缓存会丢）。
+   摇杆角度也走上面的合并通道 /api/ctrl（headN/headK/headSpd 是全局的），
+   这样两指同时拖车身和头部只发一条请求。 */
+const hpad = $('#hpad'), hknob = $('#hknob');
+const hspd = $('#hspd'), hspdv = $('#hspdv');
+let hDrag = false, headHoldTimer = null;
+
+{
+  /* 2026-11-18 用户定案：头部速度上限锁 50%。
+     老浏览器里存过 60~100 的旧值，这里一律夹回 30~50。 */
+  let v = parseInt(localStorage.getItem('head_speed') || '40', 10);
+  if (!(v >= 30)) v = 40;
+  if (v > 50) v = 50;
+  headSpd = v;
+  hspd.value = headSpd;
+  hspdv.textContent = headSpd + '%';
+}
+
+function hKnob(dx, dy){
+  hknob.style.left = 'calc(50% + ' + dx + 'px)';
+  hknob.style.top  = 'calc(50% + ' + dy + 'px)';
+}
+function headSendAngle(n, k, force){
+  /* 角度没变就不发：两个摇杆同时拖时，httpd 是单任务的，能省一半请求 */
+  if (!force && n === headN && k === headK) return;
+  headN = n; headK = k;
+  headActive = true;
+  $('#hN').textContent = n; $('#hK').textContent = k;
+  ctrlKeepOn();
+  ctrlSend();          /* 走合并通道，节流也是全局那一个 40ms */
+}
+function hMove(cx, cy){
+  const r = hpad.getBoundingClientRect();
+  const max = Math.max(1, r.width / 2 - hknob.offsetWidth / 2);
+  let dx = cx - (r.left + r.width / 2), dy = cy - (r.top + r.height / 2);
+  const d = Math.hypot(dx, dy);
+  if (d > max){ dx = dx / d * max; dy = dy / d * max; }
+  hKnob(dx, dy);
+  const nx = dx / max, ny = dy / max;          /* -1..1 */
+  /* 2026-11-18 舵机是反装的：往右拖 → 角度变小；往上推 → 角度变小（抬头）。
+     所以这里两个符号都是"减号反用"，改动前请确认方向，别按直觉改回来。 */
+  const k = Math.round(90 - nx * 55);          /* 往左拖 → 90+55；左右 ±55° */
+  const n = Math.round(90 + ny * 40);          /* 往上推 → 90-40 = 抬头；上下 ±40° */
+  headSendAngle(Math.max(0, Math.min(180, n)), Math.max(0, Math.min(180, k)), false);
+}
+hpad.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  if (headHoldTimer) { clearTimeout(headHoldTimer); headHoldTimer = null; }
+  hDrag = true;
+  if (hpad.setPointerCapture) hpad.setPointerCapture(e.pointerId);
+  hMove(e.clientX, e.clientY);
+});
+hpad.addEventListener('pointermove', e => { if (hDrag) hMove(e.clientX, e.clientY); });
+/* 2026-11-18 松手自动回中：不再停在上次位置。
+   直接发 a=4 的 90/90（走从机步进器，平滑归位），不用 a=3，
+   免得从机的"回中"把正在跑的手势也一起打断。
+   ⚠️ 归位后 headActive 再保持 1.5 秒（从机手动窗口的长度）：
+   不然最后一帧刚发完就撤，从机的窗口到期后行车姿态会把头顶走。 */
+function hRelease(){
+  if (!hDrag) return;
+  hDrag = false;
+  hKnob(0, 0);
+  headSendAngle(90, 90, true);
+  headActive = true;
+  ctrlKeepOn();
+  if (headHoldTimer) clearTimeout(headHoldTimer);
+  headHoldTimer = setTimeout(() => {
+    headHoldTimer = null;
+    headActive = false;
+    ctrlKeepOff();
+  }, 1500);
+}
+hpad.addEventListener('pointerup',     hRelease);
+hpad.addEventListener('pointercancel', hRelease);
+
+hspd.oninput = () => {
+  headSpd = parseInt(hspd.value, 10);
+  hspdv.textContent = headSpd + '%';
+  localStorage.setItem('head_speed', headSpd);
+  /* 只改速度：单发一条 /api/head，不进合并心跳。
+     否则拖一次速度条就让 headActive 永远为真，手动窗口被无限续命。 */
+  post('/api/head?a=4&nod=' + headN + '&shk=' + headK + '&s=' + headSpd);
+};
+
+document.querySelectorAll('[data-head]').forEach(b => {
+  b.onclick = () => {
+    const a = b.dataset.head;
+    const n = (a === '1' || a === '2') ? 2 : 1;
+    if (a === '3' || a === '6'){        /* 回中/放松后，摇杆和读数也跟着归位 */
+      headN = headK = 90;
+      $('#hN').textContent = 90; $('#hK').textContent = 90;
+      hKnob(0, 0);
+    }
+    /* 手势按钮优先级最高：立刻停掉合并通道里残留的 headActive，
+       否则刚拖完头 1.5 秒内点"点头"，心跳会用 90/90 把它顶回去。 */
+    if (headHoldTimer){ clearTimeout(headHoldTimer); headHoldTimer = null; }
+    headActive = false;
+    ctrlKeepOff();
+    post('/api/head?a=' + a + '&n=' + n + '&s=' + headSpd)
+      .then(t => { $('#headmsg').textContent = t; });
+  };
+});
+
+/* ── 2026-11-17 天气时钟效果预览 ──
+   四项独立记忆，任一改变就把四项一起下发（没选的下发 -1 = 不覆盖）。
+   再点同一个按钮 = 取消该项。 */
+const wxSel = { season:-1, wx:-1, sun:-1, moon:-1 };
+async function wxNow(){
+  try{
+    const j = await (await fetch('/api/wxstate?t=' + Date.now())).json();
+    $('#wxnow').textContent = '设备当前：' + j.season_name + ' · ' + j.wx_name +
+      ' · 日照 ' + j.sun + '% · 月相' + j.moon_name +
+      (j.debug ? '（预览覆盖中）' : '（真实数据）');
+  }catch(e){ $('#wxnow').textContent = '状态读取失败'; }
+}
+function wxSend(){
+  const q = [];
+  if (wxSel.season >= 0) q.push('season=' + wxSel.season);
+  if (wxSel.wx     >= 0) q.push('wx=' + wxSel.wx);
+  if (wxSel.sun    >= 0) q.push('sun=' + wxSel.sun);
+  if (wxSel.moon   >= 0) q.push('moon=' + wxSel.moon);
+  return post('/api/wxdebug?' + (q.length ? q.join('&') : 'off=1'))
+    .then(t => { $('#wxmsg').textContent = t; wxNow(); });
+}
+document.querySelectorAll('[data-wxk]').forEach(b => {
+  b.onclick = () => {
+    const k = b.dataset.wxk, v = parseInt(b.dataset.wxv, 10);
+    wxSel[k] = (wxSel[k] === v) ? -1 : v;
+    /* 单看月相时强制夜晚：白天根本不画月亮，点了也看不到 */
+    if (k === 'moon' && wxSel.moon >= 0 && wxSel.sun < 0) wxSel.sun = 0;
+    wxSend();
+  };
+});
+$('#wxclear').onclick = () => {
+  wxSel.season = wxSel.wx = wxSel.sun = wxSel.moon = -1;
+  wxSend();
+};
 /* 2026-11-15 待机省电：板级每秒轮询，改完立即生效（不用重启） */
 $('#standbySet').onclick = async () => {
   const m = parseInt($('#standby').value || '0', 10);
   const v = isNaN(m) ? 0 : Math.max(0, Math.min(120, m));
   const r = await post('/api/config?standby=' + v);
   $('#standbyMsg').textContent = (r === 'ok')
-    ? (v > 0 ? ('已保存：待机 ' + v + ' 分钟后屏幕降到最暗') : '已关闭待机省电')
+    ? (v > 0 ? ('已保存：待机 ' + v + ' 分钟变暗，满 10 分钟熄屏') : '已关闭待机省电')
     : ('保存失败：' + r);
   state();
 };
+
+/* 2026-11-20 定时提醒：每天重复、最多 8 条，存设备 NVS（关掉浏览器也照常响） */
+async function rmLoad(){
+  try{
+    const j = await (await fetch('/api/timer?t=' + Date.now())).json();
+    const box = $('#rmList');
+    if (!j.items || !j.items.length){
+      box.innerHTML = '<div class=\"hint\" style=\"margin:0\">还没有提醒</div>'; return;
+    }
+    box.replaceChildren(...j.items.map(it => {
+      const row = document.createElement('div');
+      row.className = 'row';
+      const label = document.createElement('span');
+      label.style.flex = '1';
+      label.append(document.createTextNode(it.time + '　'));
+      if (!it.en){
+        const disabled = document.createElement('span');
+        disabled.style.color = '#8a93a8';
+        disabled.textContent = '[已关] ';
+        label.append(disabled);
+      }
+      label.append(document.createTextNode(it.text));
+      const toggle = document.createElement('button');
+      toggle.className = 'ghost';
+      toggle.textContent = it.en ? '关' : '开';
+      toggle.onclick = () => rmEn(it.i, it.en ? 0 : 1);
+      const remove = document.createElement('button');
+      remove.className = 'ghost';
+      remove.textContent = '删';
+      remove.onclick = () => rmDel(it.i);
+      row.append(label, toggle, remove);
+      return row;
+    }));
+  }catch(e){}
+}
+async function rmPost(q){
+  const r = await post('/api/timer?' + q);
+  try{ const j = JSON.parse(r); if (!j.ok) alert(j.msg || '保存失败'); }catch(e){}
+  rmLoad();
+}
+function rmEn(i, on){ rmPost('en=' + i + '&on=' + on); }
+function rmDel(i){ if (confirm('删除这条提醒？')) rmPost('del=' + i); }
+$('#rmAdd').onclick = async () => {
+  const tv = ($('#rmt').value || '').trim();
+  const tx = ($('#rmtText').value || '').trim();
+  if (!tv || tv.indexOf(':') < 0){ alert('请选择时间'); return; }
+  if (!tx){ alert('请输入提醒内容'); return; }
+  await rmPost('add=1&t=' + encodeURIComponent(tv) + '&text=' + encodeURIComponent(tx));
+  $('#rmtText').value = '';
+};
+rmLoad();
+
+/* 2026-11-20 打字聊天：发一句文字给 AI，它开口回答；记录来自 /api/chat */
+const chatStateNames = {2:'配网中',3:'待命',4:'连接中',5:'聆听中',6:'说话中',7:'升级中'};
+async function chatLoad(){
+  if (document.hidden) return;          // 后台标签页不轮询，省设备 CPU
+  /* 2026-11-20：不在对话页也不轮询（设备 SRAM 只剩十几 KB，能省就省） */
+  if (!$('#pg-chat').classList.contains('on')) return;
+  try{
+    const j = await (await fetch('/api/chat?t=' + Date.now())).json();
+    $('#chatState').textContent = '设备：' + (chatStateNames[j.state] || '—') + '　（回答由设备喇叭播出）';
+    const box = $('#chatLog');
+    if (!j.items || !j.items.length){
+      box.innerHTML = '<div class=\"hint\" style=\"margin:8px\">还没有对话</div>'; return;
+    }
+    box.replaceChildren(...j.items.map(m => {
+      const row = document.createElement('div');
+      row.style.cssText = 'margin:6px 2px;display:flex;justify-content:' + (m.r === 'u' ? 'flex-end' : 'flex-start');
+      const bubble = document.createElement('div');
+      bubble.style.cssText = 'max-width:82%;padding:7px 10px;border-radius:10px;font-size:14px;line-height:1.5;word-break:break-word;' +
+        (m.r === 'u' ? 'background:#2b5cff;color:#fff' : 'background:#1b2130;color:#e8ecf5;border:1px solid #2a3348');
+      bubble.textContent = m.t;
+      row.append(bubble);
+      return row;
+    }));
+    box.scrollTop = box.scrollHeight;
+  }catch(e){}
+}
+async function chatSend(){
+  const v = ($('#chatText').value || '').trim();
+  if (!v || $('#chatSend').disabled) return;
+  $('#chatSend').disabled = true;
+  try {
+    const j = JSON.parse(await post('/api/chat?text=' + encodeURIComponent(v)));
+    if (!j.ok) { alert(j.msg || '发送失败'); return; }
+    if ($('#chatText').value.trim() === v) $('#chatText').value = '';
+    await chatLoad();
+    setTimeout(chatLoad, 800);
+    setTimeout(chatLoad, 2500);
+  } catch(e) {
+    alert('发送失败，请检查设备连接');
+  } finally {
+    $('#chatSend').disabled = false;
+  }
+}
+$('#chatSend').onclick = chatSend;
+$('#chatText').addEventListener('keydown', e => { if (e.key === 'Enter') chatSend(); });
+$('#chatClear').onclick = () => {
+  if (confirm('清空聊天记录？（只清网页上这份）')) post('/api/chat?clear=1').then(chatLoad);
+};
+chatLoad();
+setInterval(chatLoad, 3000);
 
 $('#saveloc').onclick = () => {
   const v = $('#loc').value.trim();
   if (v) post('/api/location?set=' + encodeURIComponent(v)).then(r => { alert(r === 'ok' ? '已保存' : r); state(); });
 };
 $('#autoloc').onclick = async () => { alert(await post('/api/location?auto=1')); state(); };
-$('#ledset').onclick = () => post('/api/led?color=' + encodeURIComponent($('#ledc').value) + '&b=' + $('#ledb').value + '&effect=' + $('#lede').value).then(state);
+$('#ledset').onclick = async () => {
+  try {
+    const r = await fetch('/api/led?color=' + encodeURIComponent($('#ledc').value) + '&b=' + $('#ledb').value + '&effect=' + $('#lede').value, {method:'POST'});
+    if (!r.ok) alert(await r.text());
+    await state();
+  } catch(e) { alert('灯光请求失败，请检查设备连接'); }
+};
 
 function wwToggle(){
   const custom = $('#wwmode').value === 'custom';
@@ -769,11 +1254,6 @@ $('#wwset').onclick = async () => {
   alert(r);
 };
 wwLoad();
-
-$('#carexit').onclick = async () => {
-  if (!confirm('退出小车模式并重启回正常模式？')) return;
-  alert(await post('/api/carmode'));
-};
 
 /* ── 屏幕方向（2026-11-13）── */
 $('#lcdLand').onclick = async () => {
@@ -948,31 +1428,24 @@ esp_err_t HandleState(httpd_req_t* req) {
     int n = snprintf(buf, sizeof(buf),
                      "{\"hunger\":%u,\"mood\":%u,\"bond\":%u,\"level\":%u,\"exp\":%u,"
                      "\"bg\":\"#%06X\",\"clock\":%d,\"wallpaper\":%d,\"wallpaper_on\":%d,"
-                     "\"layout\":\"%s\",\"wake_style\":\"%s\",\"reset\":\"%s\",\"notify\":%u,\"notify_text\":\"%s\","
+                     "\"layout\":\"%s\",\"wake_style\":\"%s\",\"reset\":\"%s\",\"notify\":%u,"
+                     "\"notify_text\":\"%s\","
                      "\"auto\":%d,\"panic\":\"%s\",\"wake\":\"%s\",\"loc\":\"%s\",\"led\":%s,"
                      "\"spectrum\":%d,\"subtitle\":%d,\"dance\":%d,\"standby\":%d,"
                      "\"view\":\"%s\",\"style\":%d,\"default_id\":%d,\"theme_names\":%s}",
                      /* 养成玩法（PetGame/PetState）已随 dafeiyu_pet 删除。
                         按用户要求保留 /api/state 接口和控制页功能，
                         这几个养成字段改为返回固定值。 */
-                     100u, 100u, 100u, 1u, 0u,
-                     (unsigned)(c.bg_color & 0xFFFFFF), c.clock_enabled ? 1 : 0,
-                     HasWallpaper() ? 1 : 0, c.wallpaper_enabled ? 1 : 0,
+                     100u, 100u, 100u, 1u, 0u, (unsigned)(c.bg_color & 0xFFFFFF),
+                     c.clock_enabled ? 1 : 0, HasWallpaper() ? 1 : 0, c.wallpaper_enabled ? 1 : 0,
                      c.layout == Layout::kInfo ? "info" : "desktop",
                      c.wake_style == 1 ? "eyes" : (c.wake_style == 2 ? "prim" : "orb"),
-                     DafeiyuDisplay::LastResetReason(),
-                     (unsigned)DafeiyuDisplay::NotifyCount(),
-                     DafeiyuDisplay::LastNotifyText(),
-                     DafeiyuDisplay::AutoEmoteEnabled() ? 1 : 0,
-                     DafeiyuDisplay::LastPanicStep(),
-                     DafeiyuDisplay::WakeDebug(),
-                     loc_json,
-                     led_json.c_str(),
-                     c.spectrum_enabled ? 1 : 0,
-                     c.subtitle_enabled ? 1 : 0,
-                     c.led_dance_enabled ? 1 : 0,
-                     StandbyMinutes(),
-                     view_s, style, (disp != nullptr) ? disp->WebDefaultView() : 0, names);
+                     DafeiyuDisplay::LastResetReason(), (unsigned)DafeiyuDisplay::NotifyCount(),
+                     DafeiyuDisplay::LastNotifyText(), DafeiyuDisplay::AutoEmoteEnabled() ? 1 : 0,
+                     DafeiyuDisplay::LastPanicStep(), DafeiyuDisplay::WakeDebug(), loc_json,
+                     led_json.c_str(), c.spectrum_enabled ? 1 : 0, c.subtitle_enabled ? 1 : 0,
+                     c.led_dance_enabled ? 1 : 0, StandbyMinutes(), view_s, style,
+                     (disp != nullptr) ? disp->WebDefaultView() : 0, names);
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_send(req, buf, n);
 }
@@ -1171,7 +1644,8 @@ esp_err_t HandleLedSet(httpd_req_t* req) {
     }
     int level = b.empty() ? -1 : atoi(b.c_str());
     if (!led->Set(color, level, effect.empty() ? std::string("on") : effect)) {
-        return httpd_resp_sendstr(req, "不认识的颜色或效果");
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        return httpd_resp_sendstr(req, "灯光设置失败，请检查颜色、效果及彩灯连接");
     }
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, led->GetStateJson().c_str());
@@ -1282,6 +1756,81 @@ esp_err_t HandleThemeSet(httpd_req_t* req) {
     disp->SetThemeById(id);
     char buf[64];
     snprintf(buf, sizeof(buf), "已请求主题 %d", id);
+    return httpd_resp_sendstr(req, buf);
+}
+
+/* 2026-11-17 天气时钟「预览所有状态」调试接口：
+   /api/wxdebug?season=0&wx=2&sun=100&moon=4
+     season 0春 1夏 2秋 3冬（-1 不覆盖）
+     wx     0晴 1多云 2雨 3雪 4雷 5雾 6沙尘 7极端
+     sun    0~100 日照强度（0=全夜 100=全昼）
+     moon   0~7 月相（0新月 … 4满月 … 7残月）
+   /api/wxdebug?off=1 清除全部覆盖。
+   只改背景渲染（季节图/昼夜调色/天气特效/月亮），顶部文字仍是真实天气。 */
+esp_err_t HandleWxDebug(httpd_req_t* req) {
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    const std::string season = QueryValue(req->uri, "season");
+    const std::string wx = QueryValue(req->uri, "wx");
+    const std::string sun = QueryValue(req->uri, "sun");
+    const std::string moon = QueryValue(req->uri, "moon");
+    const std::string off = QueryValue(req->uri, "off");
+
+    if (off == "1" || (season.empty() && wx.empty() && sun.empty() && moon.empty())) {
+        scene_debug_set(-1, -1, -1, -1);
+        return httpd_resp_sendstr(req, "debug cleared");
+    }
+    scene_debug_set(season.empty() ? -1 : atoi(season.c_str()), wx.empty() ? -1 : atoi(wx.c_str()),
+                    sun.empty() ? -1 : atoi(sun.c_str()), moon.empty() ? -1 : atoi(moon.c_str()));
+    char buf[160];
+    snprintf(buf, sizeof(buf), "ok season=%s wx=%s sun=%s moon=%s（切到天气时钟看，off=1 清除）",
+             season.empty() ? "-" : season.c_str(), wx.empty() ? "-" : wx.c_str(),
+             sun.empty() ? "-" : sun.c_str(), moon.empty() ? "-" : moon.c_str());
+    return httpd_resp_sendstr(req, buf);
+}
+
+/* 2026-11-17 只读状态：/api/wxstate
+   网页「天气时钟预览」卡片用它显示设备此刻到底在渲染什么 ——
+   季节/天气/日照/月相的真实值 + 覆盖值，用来核对 API 解析有没有问题
+   （比如月相是不是一直卡在满月）。不改任何状态。 */
+esp_err_t HandleWxState(httpd_req_t* req) {
+    httpd_resp_set_type(req, "application/json");
+    weather_data_t d;
+    weather_get(&d);
+    const int64_t now = (int64_t)time(NULL);
+
+    const int season_real = (int)weather_season_ts(now);
+    const int sun_real = (int)(weather_sun_factor(now) * 100.0f + 0.5f);
+    const int moon_real = (int)d.moon;
+    const int wx_real = (int)d.category;
+
+    int ds = -1, dw = -1, dn = -1, dm = -1;
+    const bool dbg = scene_debug_get(&ds, &dw, &dn, &dm);
+    const int season = (ds >= 0) ? ds : season_real;
+    const int wx = (dw >= 0) ? dw : wx_real;
+    const int sun = (dn >= 0) ? dn : sun_real;
+    const int moon = (dm >= 0) ? dm : moon_real;
+
+    static const char* kSeason[] = {"春", "夏", "秋", "冬"};
+    static const char* kWx[] = {"晴", "多云", "雨", "雪", "雷", "雾", "沙尘", "极端"};
+    static const char* kMoon[] = {"新月", "娥眉月", "上弦月", "盈凸月",
+                                  "满月", "亏凸月", "下弦月", "残月"};
+    auto nm = [](const char** t, int n, int v) -> const char* {
+        return (v >= 0 && v <= n) ? t[v] : "-";
+    };
+
+    char buf[512];
+    snprintf(buf, sizeof(buf),
+             "{\"valid\":%d,\"season\":%d,\"season_name\":\"%s\","
+             "\"wx\":%d,\"wx_name\":\"%s\",\"sun\":%d,"
+             "\"moon\":%d,\"moon_name\":\"%s\","
+             "\"moon_real\":%d,\"moon_real_name\":\"%s\","
+             "\"season_real\":%d,\"wx_real\":%d,\"sun_real\":%d,"
+             "\"desc\":\"%s\",\"aqi\":%d,\"aqi_cat\":\"%s\","
+             "\"debug\":%d,\"dbg_season\":%d,\"dbg_wx\":%d,"
+             "\"dbg_sun\":%d,\"dbg_moon\":%d}",
+             d.valid ? 1 : 0, season, nm(kSeason, 3, season), wx, nm(kWx, 7, wx), sun, moon,
+             nm(kMoon, 7, moon), moon_real, nm(kMoon, 7, moon_real), season_real, wx_real, sun_real,
+             d.text, d.aqi, d.aqi_category, dbg ? 1 : 0, ds, dw, dn, dm);
     return httpd_resp_sendstr(req, buf);
 }
 
@@ -1418,7 +1967,9 @@ esp_err_t HandleCarDrive(httpd_req_t* req) {
     if (ms < 0) ms = 0;
     if (ms > 5000) ms = 5000;
 
-    if (!EspNowLink::Get().Send(steer, throttle, static_cast<uint16_t>(ms))) {
+    /* 2026-11-18：网页遥控带 src=1，从机会把舵机停住（双舵机+双电机抢电流
+       会把车拉成一顿一顿的），并且只发 1 包不 3 连发。 */
+    if (!car_action::SendManual(steer, throttle, static_cast<uint16_t>(ms))) {
         return httpd_resp_sendstr(req, "ESP-NOW 发送失败（WiFi 未就绪？）");
     }
 
@@ -1613,7 +2164,7 @@ esp_err_t HandleExploreCfg(httpd_req_t* req) {
     }
 
     const int act = (s_action == "start") ? 1 : 0;
-    if (!link.SendExplore(act, spd, dur)) {
+    if (!car_action::Explore(act, spd, dur)) {
         snprintf(buf, sizeof(buf),
                  "{\"success\":false,\"message\":\"指令没发出去，ESP-NOW 没启动\"}");
         return httpd_resp_sendstr(req, buf);
@@ -1645,22 +2196,215 @@ esp_err_t HandleVoiceCfg(httpd_req_t* req) {
     return httpd_resp_sendstr(req, buf);
 }
 
+/* ── 2026-11-18 头部双舵机：/api/head ──
+   用法：/api/head?a=1..12[&n=1..5][&s=30..100][&nod=0..180&shk=0..180]
+   a = 1 点头 / 2 摇头 / 3 回中 / 4 绝对角度(摇杆) / 5 随机装饰 / 6 放松
+       7 左看 / 8 右看 / 9 抬头 / 10 低头 / 11 点头+左看 / 12 点头+右看；
+   n = 次数；s = 速度百分比；nod/shk 只在 a=4 时有效。
+   动作在 C3 从机本地插值执行，这里只发一条动作包（a=4 只发 1 次，其余 4 连发）。 */
+esp_err_t HandleHeadCtrl(httpd_req_t* req) {
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    const std::string a = QueryValue(req->uri, "a");
+    if (a.empty()) {
+        return httpd_resp_sendstr(
+            req,
+            "usage: /api/head?a=1(nod)|2(shake)|3(center)|4(angle,nod=&shk=)|5(random)|6(relax)"
+            "&n=1..5&s=30..100");
+    }
+    const std::string n = QueryValue(req->uri, "n");
+    const std::string s = QueryValue(req->uri, "s");
+    const std::string nod = QueryValue(req->uri, "nod");
+    const std::string shk = QueryValue(req->uri, "shk");
+    const int action = atoi(a.c_str());
+    const int rep = n.empty() ? 2 : atoi(n.c_str());
+    int spd = s.empty() ? 50 : atoi(s.c_str());
+    if (spd <= 0 || spd > 50)
+        spd = 50;
+    const int nod_deg = nod.empty() ? 0 : atoi(nod.c_str());
+    const int shake_deg = shk.empty() ? 0 : atoi(shk.c_str());
+
+    if (action < 1 || action > 16) {
+        return httpd_resp_sendstr(
+            req,
+            "fail: a 只能是 1..16（1点头 2摇头 3回中 4角度 5随机 6放松 "
+            "7左看 8右看 9抬头 10低头 "
+            "11抬头+左看 12抬头+右看 13低头+左看 14低头+右看 15歪头 16张望）");
+    }
+    if (!EspNowLink::Get().SendHead(action, rep, spd, nod_deg, shake_deg)) {
+        return httpd_resp_sendstr(req, "fail: ESP-NOW 未启动（需进入小车模式并连上 WiFi）");
+    }
+    /* ⚠️ 必须和 action 范围（1..16）等长，少一项就是越界读 —— 2026-11-18
+       扩动作时漏改这里，snprintf 拿野指针当 %s 用，直接把设备打重启。 */
+    static const char* kName[] = {"",         "点头",      "摇头",      "回中",      "角度",
+                                  "随机装饰", "放松",      "向左看",    "向右看",    "抬头",
+                                  "低头",     "抬头+左看", "抬头+右看", "低头+左看", "低头+右看",
+                                  "歪头",     "张望"};
+    static_assert(sizeof(kName) / sizeof(kName[0]) == 17,
+                  "kName 必须覆盖 action 1..16，否则 kName[action] 越界");
+    char buf[96];
+    if (action == 4) {
+        snprintf(buf, sizeof(buf), "ok 角度 %d/%d", nod_deg, shake_deg);
+    } else {
+        snprintf(buf, sizeof(buf), "ok %s x%d", kName[action], rep);
+    }
+    return httpd_resp_sendstr(req, buf);
+}
+
+/* ── 2026-11-18 遥控界面：网页进控制页时屏幕切表情 ──
+   用户要求：进入遥控界面屏幕只看表情（待机也不出时钟），回主页恢复时钟。
+   网页进控制页发 /api/face?on=1，之后每 20 秒保活一次；60 秒没收到保活
+   自动恢复时钟（浏览器直接关掉 / 手机锁屏也能回来，不会一直挂着表情）。 */
+static esp_timer_handle_t s_face_timer = nullptr;
+
+static void FaceOnlyTimeout(void*) {
+    Application::GetInstance().Schedule([]() {
+        if (auto* d = DafeiyuDisplay::Instance(); d != nullptr && !CamStreamRunning()) {
+            d->SetCarFaceOnly(false);
+            ESP_LOGW(TAG, "遥控界面：60 秒无保活，屏幕恢复时钟");
+        }
+    });
+}
+
+esp_err_t HandleFaceOnly(httpd_req_t* req) {
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    const std::string on = QueryValue(req->uri, "on");
+    auto* disp = DafeiyuDisplay::Instance();
+    if (disp == nullptr) {
+        return httpd_resp_sendstr(req, "display not ready");
+    }
+    const bool enable = !on.empty() && atoi(on.c_str()) != 0;
+
+    if (s_face_timer == nullptr) {
+        esp_timer_create_args_t a = {
+            .callback = FaceOnlyTimeout,
+            .arg = nullptr,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "face_only",
+            .skip_unhandled_events = true,
+        };
+        esp_timer_create(&a, &s_face_timer);
+    }
+    if (s_face_timer != nullptr) {
+        esp_timer_stop(s_face_timer);
+        if (enable) {
+            esp_timer_start_once(s_face_timer, 60LL * 1000 * 1000);
+        }
+    }
+    // Camera mode owns the face-only view until CamModeExit restores it.
+    disp->SetCarFaceOnly(enable || CamStreamRunning());
+    return httpd_resp_sendstr(req, enable || CamStreamRunning() ? "face" : "clock");
+}
+
+/* ── 2026-11-18 合并控制通道：/api/ctrl ──
+   一次 HTTP 同时下发「车身 + 头部」。原来是两个摇杆各发各的（40ms）+ 各自保活，
+   合计 50+ 请求/秒，而 httpd 是单任务的 —— 两个手指一起按就排队，看起来卡顿。
+   现在网页只发这一条：带 steer/thr 就动车，带 nod/shk 就动头，一次可以带全。
+   /api/car、/api/head 保留（语音链路和单点按钮还在用）。 */
+esp_err_t HandleCtrl(httpd_req_t* req) {
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    const std::string s_steer = QueryValue(req->uri, "steer");
+    const std::string s_thr = QueryValue(req->uri, "thr");
+    const std::string s_nod = QueryValue(req->uri, "nod");
+    const std::string s_shk = QueryValue(req->uri, "shk");
+    const std::string s_spd = QueryValue(req->uri, "s");
+    const std::string s_ms = QueryValue(req->uri, "ms");
+
+    const bool has_car = !s_steer.empty() || !s_thr.empty();
+    const bool has_head = !s_nod.empty() || !s_shk.empty();
+
+    if (!has_car && !has_head) {
+        return httpd_resp_sendstr(req,
+                                  "usage: /api/ctrl?steer=0&thr=60[&ms=500][&nod=90&shk=90&s=60]");
+    }
+
+    int steer = 0, thr = 0, ms = 500;
+    if (has_car) {
+        /* 和 /api/car 一致：非小车模式不放车，避免桌上误转。
+           缓存一次就行 —— 切模式会重启，缓存不会过期；也不能每次读 NVS，
+           25 请求/秒读 flash 本身就是卡顿源。 */
+        static int car_mode_cached = -1;
+        if (car_mode_cached < 0) {
+            Settings ls("lcd_display", false);
+            car_mode_cached = ls.GetInt("car_mode", 0);
+        }
+        if (car_mode_cached == 0) {
+            return httpd_resp_sendstr(req, "当前不是小车模式，请先进入小车模式");
+        }
+        steer = s_steer.empty() ? 0 : atoi(s_steer.c_str());
+        thr = s_thr.empty() ? 0 : atoi(s_thr.c_str());
+        ms = s_ms.empty() ? 500 : atoi(s_ms.c_str());
+        if (ms < 0)
+            ms = 0;
+        if (ms > 5000)
+            ms = 5000;
+    }
+
+    /* ⚠️ 2026-11-18 定案：车 + 头**只发一条包**。
+       踩过的坑（实测数据都在从机诊断里）：
+         · 同一条请求里先发头包、隔 3ms 再发车包 → 从机 163 条里收到 0 条头包；
+           等「发送完成」回调再发也一样。ESP-NOW 连发两次必然顶掉前一个缓冲。
+         · 单发 10Hz 能到 60%，25Hz 全丢 —— 所以"降频"也不是出路。
+       唯一可靠的做法是合并：一条 16 字节 CarCmdHead 同时带车和头，
+       从机收到后自己拆成「电机指令 + 舵机角度」。一次请求一包，没有第二个包可丢。 */
+    bool head_ok = true, car_ok = true;
+    int nod = 0, shk = 0, spd = 60;
+    if (has_head) {
+        nod = s_nod.empty() ? 90 : atoi(s_nod.c_str());
+        shk = s_shk.empty() ? 90 : atoi(s_shk.c_str());
+        spd = s_spd.empty() ? 50 : atoi(s_spd.c_str());
+        if (spd <= 0 || spd > 50)
+            spd = 50;
+    }
+
+    if (has_car && has_head) {
+        const bool ok =
+            car_action::SendManualCmdHead(steer, thr, static_cast<uint16_t>(ms), nod, shk, spd);
+        head_ok = car_ok = ok;
+    } else if (has_head) {
+        /* 只拖头部（a=4 绝对角度）：从机会开 1.5 秒手动窗口，
+           按住期间不会被行车姿态顶掉。单包不受连发影响。 */
+        head_ok = EspNowLink::Get().SendHead(4, 1, spd, nod, shk);
+    } else {
+        car_ok = car_action::SendManual(steer, thr, static_cast<uint16_t>(ms));
+    }
+
+    /* 限流诊断（约 2 秒一行，25Hz 下每 50 条打一次） */
+    {
+        static uint32_t n_req = 0, n_both = 0, n_fail = 0;
+        ++n_req;
+        if (has_car && has_head)
+            ++n_both;
+        if (!head_ok || !car_ok)
+            ++n_fail;
+        if ((n_req % 50) == 0) {
+            ESP_LOGI(TAG,
+                     "[ctrl] 近%u条: 车+头合并 %u 条, 发送失败 %u "
+                     "(最后 nod=%d shk=%d steer=%d thr=%d)",
+                     static_cast<unsigned>(n_req), static_cast<unsigned>(n_both),
+                     static_cast<unsigned>(n_fail), nod, shk, steer, thr);
+            n_req = n_both = n_fail = 0;
+        }
+    }
+
+    if (!car_ok || !head_ok) {
+        return httpd_resp_sendstr(req, "fail: ESP-NOW 未启动");
+    }
+    return httpd_resp_sendstr(req, "ok");
+}
+
 /* 2026-11-10 退出小车模式（保底通道）：写 NVS 后重启。
    不依赖语音/LLM —— 小车模式界面出问题时网页点一下就回来。 */
 esp_err_t HandleCarModeExit(httpd_req_t* req) {
-    Settings s("lcd_display", true);
-    s.SetInt("car_mode", 0);
-    s.SetInt("ui_mode", 0);   /* 2026-11-15 与 car_mode 同步，否则重启后仍按旧 ui_mode */
-    /* 2026-11-13：还原进小车前方向（主题竖屏进小车再退出要保持竖屏） */
-    s.SetInt("lcd_mode", s.GetInt("car_prev_lcd", 1) != 0 ? 1 : 0);
-    /* ⚠️ 2026-11-10：必须显式落盘再重启，否则写入随掉电丢失。 */
-    s.Commit();
-    ESP_LOGW(TAG, "网页：退出小车模式，已落盘，重启生效");
     httpd_resp_set_type(req, "text/plain; charset=utf-8");
-    httpd_resp_sendstr(req, "已退出小车模式，设备重启中…");
-    vTaskDelay(pdMS_TO_TICKS(1000));   // 给 HTTP 响应留时间发出去
-    esp_restart();
-    return ESP_OK;   // 不会执行到
+    auto* disp = DafeiyuDisplay::Instance();
+    if (disp == nullptr) {
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        return httpd_resp_sendstr(req, "display not ready");
+    }
+    if (!disp->WebExitCarMode()) {
+        return httpd_resp_sendstr(req, "当前不是小车模式");
+    }
+    return httpd_resp_sendstr(req, "已请求退出小车模式，设备重启中…");
 }
 
 /* ── 屏幕方向（2026-11-13 用户要求：主题模式下也能切横竖屏）──
@@ -1685,7 +2429,7 @@ esp_err_t HandleLcdMode(httpd_req_t* req) {
     Settings cfg("lcd_display", true);
     if (cfg.GetInt("car_mode", 0) != 0) {
         httpd_resp_set_type(req, "text/plain; charset=utf-8");
-        return httpd_resp_sendstr(req, "小车模式固定竖屏，请先退出小车模式");
+        return httpd_resp_sendstr(req, "小车模式固定竖屏，该设置不可用");
     }
 
     const int mode = atoi(s.c_str());
@@ -1725,6 +2469,8 @@ esp_err_t HandleCamStart(httpd_req_t* req) {
     if (ls.GetInt("car_mode", 0) == 0) {
         return httpd_resp_sendstr(req, "当前不是小车模式，图传只在车模式下可用");
     }
+    std::unique_lock<std::mutex> mode_lock(s_cam_mode_mutex);
+    const uint32_t generation = ++s_cam_mode_generation;
     /* 已经在图传模式里（页面刷新 / 「重启图传」按钮）就别再走一遍停小智 + 800ms 等待，
        但要踢掉旧推流，否则单任务服务器上旧流会把新流堵死。 */
     if (CamStreamRunning()) {
@@ -1750,7 +2496,7 @@ esp_err_t HandleCamStart(httpd_req_t* req) {
        注意用 CloseAudioChannelForSuspend（只关通道、保留 protocol_），
        不能用 ResetProtocol —— 那个会把 protocol_ 置空，设备之后叫不醒，只能重启。 */
     app.CloseAudioChannelForSuspend();
-    vTaskDelay(pdMS_TO_TICKS(800));   /* 等主任务真正断开会话 */
+    vTaskDelay(pdMS_TO_TICKS(800)); /* 等主任务真正断开会话 */
 
     /* 2026-11-12：图传期间关掉 WiFi 省电。
        默认待机是 LOW_POWER（modem sleep），新 TCP 连接偶发会被丢掉 ——
@@ -1763,12 +2509,14 @@ esp_err_t HandleCamStart(httpd_req_t* req) {
     }
 
     if (!StartCamStreamServer()) {
-        /* 起不来必须把小智还回去，不能把设备卡成哑巴 */
-        audio.EnableWakeWordDetection(true);
-        if (disp != nullptr) {
-            disp->SetCarFaceOnly(false);
+        // 旧服务器可能仍占着相机；确认停净后才能恢复语音。
+        const bool stopped = StopCamStreamServer();
+        mode_lock.unlock();
+        if (stopped) {
+            RestoreAfterCam(generation);
         }
-        return httpd_resp_sendstr(req, "图传服务器启动失败（内部内存不足或 81 口被占，详见串口日志）");
+        return httpd_resp_sendstr(req,
+                                  "图传服务器启动失败（内部内存不足或 81 口被占，详见串口日志）");
     }
     ESP_LOGW(TAG, "图传模式：小智已停用（会话/唤醒词/语音处理关闭），81 口已起");
     return httpd_resp_sendstr(req, "ok");
@@ -1804,6 +2552,9 @@ esp_err_t HandleWallpaperUpload(httpd_req_t* req) {
 esp_err_t HandleWallpaperDelete(httpd_req_t* req) {
     DeleteWallpaper();
     SaveConfig(GetConfig());
+    if (DafeiyuDisplay::Instance() != nullptr) {
+        DafeiyuDisplay::Instance()->RefreshWallpaper();
+    }
     httpd_resp_set_type(req, "text/plain; charset=utf-8");
     return httpd_resp_sendstr(req, "已删除");
 }
@@ -1854,27 +2605,22 @@ esp_err_t HandleAct(httpd_req_t* req) {
    ⚠️ 必须留在匿名 namespace **外面**：板级要按 dafeiyu::CamModeExit 取地址，
    放匿名 space 里就成了另一个实体，头文件声明会和它构成重载（编译报 ambiguous）。 */
 void CamModeExit() {
-    StopCamStreamServer();
+    std::unique_lock<std::mutex> mode_lock(s_cam_mode_mutex);
+    const uint32_t generation = ++s_cam_mode_generation;
+    if (!StopCamStreamServer()) {
+        ESP_LOGW(TAG, "图传尚未停止，暂不恢复语音");
+        return;
+    }
     /* 图传期间的 PERFORMANCE 保持不回退。
        2026-11-15：实测本机 RTT 锯齿 17→110ms、网关 1~9ms，modem sleep 导致的
        TCP 队头阻塞就是音频断档的来源；用户优先流畅度 → 常驻 PS_NONE。 */
     Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
-    auto* disp = DafeiyuDisplay::Instance();
-    if (disp != nullptr) {
-        disp->SetCarFaceOnly(false);
-    }
     /* 恢复小智放 application 主任务里做：EnableWakeWordDetection 内部要等唤醒词任务
        起来，别堵在 httpd 任务（或 esp_timer 任务）上。
        配置照 idle 分支来：只开唤醒词，语音处理保持关闭。
        ⚠️ 不要 EnableVoiceProcessing(true)：两个引擎同时抢麦克风，唤醒会失灵。 */
-    Application::GetInstance().Schedule([]() {
-        auto& app = Application::GetInstance();
-        app.SetDeviceState(kDeviceStateIdle);
-        auto& audio = app.GetAudioService();
-        audio.EnableVoiceProcessing(false);
-        audio.EnableWakeWordDetection(true);
-        ESP_LOGW(TAG, "图传模式：小智已恢复");
-    });
+    mode_lock.unlock();
+    RestoreAfterCam(generation);
     ESP_LOGW(TAG, "图传模式：已退出");
 }
 
@@ -1887,6 +2633,20 @@ bool WebServerRunning() {
     return s_server != nullptr;
 }
 
+/* ── 2026-11-18 修复「网页控制不跟手 / 舵机一顿一顿」的根因 ──
+   实测每个请求 total 60~96ms，拆开看：TCP 握手 2~27ms、首字节 15~44ms，
+   剩下的 40~50ms 全卡在"首字节之后到收完" —— 这是典型的 TCP Nagle +
+   delayed ACK：响应体只有几十字节，lwIP 默认开 Nagle，第一段发出后剩余的
+   小段要等客户端约 40ms 的延迟确认才放行。
+   摇杆 25Hz 因此实际只跑出 10Hz（每帧 100ms），舵机就"走一下停一下"。
+   会话建立时关掉 Nagle，所有接口一次性受益（不只是摇杆）。 */
+static esp_err_t HttpSessionOpen(httpd_handle_t hd, int sockfd) {
+    (void)hd;
+    int one = 1;
+    setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    return ESP_OK;
+}
+
 void StopWebServer() {
     if (s_server == nullptr) {
         return;
@@ -1896,9 +2656,115 @@ void StopWebServer() {
     ESP_LOGI(TAG, "控制页已停止（让出 80 端口给官方配网页）");
 }
 
+/* ── 2026-11-20 定时提醒 /api/timer ────────────────────────────────────
+   GET  不带参数            → 返回列表 {"ok":1,"items":[...]}
+   POST ?add=1&t=07:30&text=该吃药了
+        ?del=<序号>        ?en=<序号>&on=0|1
+   到点触发逻辑在 reminder.cc（1Hz 任务），这里只做增删改查。 */
+esp_err_t HandleTimer(httpd_req_t* req) {
+    std::string q = req->uri;  // ESP-IDF 的 uri 含 query
+    std::string add = QueryValue(q, "add");
+    std::string del = QueryValue(q, "del");
+    std::string en = QueryValue(q, "en");
+    std::string on = QueryValue(q, "on");
+    std::string t = QueryValue(q, "t");
+    std::string text = QueryValue(q, "text");
+
+    std::string msg = "ok";
+    bool ok = true;
+    int hh = 0;
+    int mm = 0;
+    if (!del.empty()) {
+        ok = remind::Remove(atoi(del.c_str()));
+        if (!ok)
+            msg = "序号不存在";
+    } else if (!en.empty()) {
+        ok = remind::SetEnabled(atoi(en.c_str()), on == "1");
+        if (!ok)
+            msg = "序号不存在";
+    } else if (!add.empty()) {
+        if (sscanf(t.c_str(), "%d:%d", &hh, &mm) != 2 || hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+            ok = false;
+            msg = "时间格式应为 HH:MM";
+        } else if (text.empty()) {
+            ok = false;
+            msg = "提醒内容不能为空";
+        } else if (!remind::Add(hh, mm, text)) {
+            ok = false;
+            msg = "已满 8 条或内容不合法";
+        }
+    }
+
+    std::string body = std::string("{\"ok\":") + (ok ? "1" : "0") + ",\"msg\":\"" + msg +
+                       "\",\"items\":" + remind::ToJson() + "}";
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, body.c_str());
+}
+
+/* ── 2026-11-20 打字聊天 /api/chat ─────────────────────────────────────
+   GET  → {"ok":1,"state":3,"items":[{"r":"u","t":"..."}]}
+   POST ?text=...  → 当成"用户说的这句话"送给 AI（设备会开口回答）
+        ?clear=1   → 清空记录
+   SendTextToAi 内部已 Schedule 到主任务，无需为每个请求再分配任务栈。 */
+
+esp_err_t HandleChat(httpd_req_t* req) {
+    std::string q = req->uri;
+    std::string text = QueryValue(q, "text");
+    std::string clear = QueryValue(q, "clear");
+
+    if (!clear.empty()) {
+        chatlog::Clear();
+    }
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    if (!text.empty()) {
+        if (CamStreamRunning()) {
+            return httpd_resp_sendstr(req, "{\"ok\":0,\"msg\":\"请先退出图传再聊天\"}");
+        }
+        if (text.find('\0') != std::string::npos) {
+            return httpd_resp_sendstr(req, "{\"ok\":0,\"msg\":\"内容包含无效字符\"}");
+        }
+        if (text.size() > 200) {
+            size_t end = 200;
+            while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80)
+                --end;
+            text.resize(end);
+        }
+        chatlog::BeginTypedTurn(text.c_str());
+        chatlog::Add("user", text.c_str());
+        Application::GetInstance().SendTextToAi(text);
+    }
+
+    const int state = (int)Application::GetInstance().GetDeviceState();
+    std::string body = std::string("{\"ok\":1,\"state\":") + std::to_string(state) +
+                       ",\"items\":" + chatlog::ToJson(8) + "}";
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, body.c_str());
+}
+
+/* ── 2026-11-20 /api/log：把设备最近约 6KB 日志直接吐出来 ─────────────
+   为什么要有它：抓串口时 CH340 会在设备复位后断句柄，后台脚本跟着崩，
+   现场复现白做。有了这个接口，浏览器打开 http://设备IP/api/log 就能看。 */
+esp_err_t HandleLog(httpd_req_t* req) {
+    constexpr size_t kBufSize = 6400;
+    auto* buf = static_cast<char*>(malloc(kBufSize));
+    if (buf == nullptr) {
+        httpd_resp_set_type(req, "text/plain; charset=utf-8");
+        return httpd_resp_sendstr(req, "(内存不足)");
+    }
+    const size_t n = diaglog::Snapshot(buf, kBufSize);
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    const esp_err_t err = httpd_resp_send(req, buf, n);
+    free(buf);
+    return err;
+}
+
 bool StartWebServer() {
     if (s_server != nullptr) {
         return true;   // 已经在跑，重试调用直接返回，别重复占用端口
+    }
+    // Reserve the HTTP ports for provisioning until station connectivity is established.
+    if (!WifiManager::GetInstance().IsConnected()) {
+        return false;
     }
     /* ⚠️ 2026-11-13 实测教训：这个函数在开机第 12 秒被调用，那一刻是内存
        最低谷（free 2.8KB / 最大块 2.3KB）。httpd 在内存不足时 socket() 会失败，
@@ -1919,6 +2785,9 @@ bool StartWebServer() {
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.uri_match_fn = httpd_uri_match_wildcard;
+    /* 2026-11-18：新连接一律关 Nagle（见 HttpSessionOpen 注释）。
+       不加这一行，每个响应都会多等 40~50ms，摇杆只能跑到 10Hz。 */
+    config.open_fn = HttpSessionOpen;
     // 内存这台机子上是硬约束（实测内部 SRAM 一度只剩 127 字节，httpd 直接
     // select() error 12 = ENOMEM 并在日志里刷 "Closing invalid socket"）。
     // 默认 max_open_sockets=7，每个 socket 都要吃 LWIP 的内部分配 —— 而这
@@ -1932,7 +2801,9 @@ bool StartWebServer() {
        表现就是新接口一律 404（/api/speed 就这么消失的）。 */
     /* 2026-11-13 再放宽到 40：/api/lcd、/api/speed、/api/mem 都是新加的，
        32 又不够了。上限不够时 httpd_register_uri_handler 会静默失败 → 404。 */
-    config.max_uri_handlers = 40;
+    /* 2026-11-18 再放到 56：路由已经 42 条（/api/wxdebug、/api/wxstate、
+       /api/head 都是新加的），40 刚好把最后两条挤掉。 */
+    config.max_uri_handlers = 56;
     config.lru_purge_enable = true;  // 没槽位时回收最久没用的连接
     config.keep_alive_enable = true;
     config.keep_alive_idle = 2;
@@ -2002,23 +2873,40 @@ bool StartWebServer() {
         {"/api/wakeword", HTTP_GET, HandleWakeWordGet, nullptr},
         {"/api/wakeword", HTTP_POST, HandleWakeWordSet, nullptr},
         {"/api/theme", HTTP_GET, HandleThemeSet, nullptr},
-        {"/api/carmode", HTTP_POST, HandleCarModeExit, nullptr},   /* 2026-11-10 退出小车模式保底通道 */
-        {"/api/lcd", HTTP_GET, HandleLcdMode, nullptr},            /* 2026-11-13 横竖屏切换（主题模式） */
+        {"/api/carmode", HTTP_POST, HandleCarModeExit,
+         nullptr},                                      /* 2026-11-10 退出小车模式保底通道 */
+        {"/api/lcd", HTTP_GET, HandleLcdMode, nullptr}, /* 2026-11-13 横竖屏切换（主题模式） */
         {"/api/lcd", HTTP_POST, HandleLcdMode, nullptr},
-        {"/api/car", HTTP_GET, HandleCarDrive, nullptr},           /* 2026-11-11 小车遥控（ESP-NOW） */
+        {"/api/car", HTTP_GET, HandleCarDrive, nullptr}, /* 2026-11-11 小车遥控（ESP-NOW） */
         {"/api/car", HTTP_POST, HandleCarDrive, nullptr},
-        {"/api/dist", HTTP_GET, HandleDistCfg, nullptr},           /* 2026-11-12 距离保护阈值（GY-530） */
+        {"/api/dist", HTTP_GET, HandleDistCfg, nullptr}, /* 2026-11-12 距离保护阈值（GY-530） */
         {"/api/dist", HTTP_POST, HandleDistCfg, nullptr},
-        {"/api/voice", HTTP_GET, HandleVoiceCfg, nullptr},         /* 2026-11-12 语音打断开关 */
+        {"/api/voice", HTTP_GET, HandleVoiceCfg, nullptr}, /* 2026-11-12 语音打断开关 */
         {"/api/voice", HTTP_POST, HandleVoiceCfg, nullptr},
-        {"/api/explore", HTTP_GET, HandleExploreCfg, nullptr},     /* 2026-11-12 探索模式（网页直发） */
+        {"/api/explore", HTTP_GET, HandleExploreCfg, nullptr}, /* 2026-11-12 探索模式（网页直发） */
         {"/api/explore", HTTP_POST, HandleExploreCfg, nullptr},
-        {"/api/speed", HTTP_GET, HandleSpeedSet, nullptr},         /* 2026-11-12 全局速度（下发给从机） */
+        {"/api/speed", HTTP_GET, HandleSpeedSet, nullptr}, /* 2026-11-12 全局速度（下发给从机） */
         {"/api/speed", HTTP_POST, HandleSpeedSet, nullptr},
-        {"/api/mem", HTTP_GET, HandleMemInfo, nullptr},            /* 2026-11-13 内存账单 */
-        {"/api/camstart", HTTP_POST, HandleCamStart, nullptr},     /* 2026-11-12 进图传模式（按需） */
-        {"/api/camstop", HTTP_POST, HandleCamStop, nullptr},       /* 2026-11-12 退图传模式 */
-        {"/cam", HTTP_GET, HandleCamPage, nullptr},                /* 2026-11-12 图传页放 80 口，永远能打开 */
+        {"/api/head", HTTP_GET, HandleHeadCtrl,
+         nullptr}, /* 2026-11-18 头部双舵机（点头/摇头/回中） */
+        {"/api/head", HTTP_POST, HandleHeadCtrl, nullptr},
+        {"/api/ctrl", HTTP_GET, HandleCtrl, nullptr}, /* 2026-11-18 车身+头部合并下发 */
+        {"/api/ctrl", HTTP_POST, HandleCtrl, nullptr},
+        {"/api/face", HTTP_GET, HandleFaceOnly, nullptr}, /* 2026-11-18 遥控界面：屏幕切表情 */
+        {"/api/face", HTTP_POST, HandleFaceOnly, nullptr},
+        {"/api/mem", HTTP_GET, HandleMemInfo, nullptr},        /* 2026-11-13 内存账单 */
+        {"/api/camstart", HTTP_POST, HandleCamStart, nullptr}, /* 2026-11-12 进图传模式（按需） */
+        {"/api/camstop", HTTP_POST, HandleCamStop, nullptr},   /* 2026-11-12 退图传模式 */
+        {"/cam", HTTP_GET, HandleCamPage, nullptr}, /* 2026-11-12 图传页放 80 口，永远能打开 */
+        {"/api/wxdebug", HTTP_GET, HandleWxDebug, nullptr}, /* 2026-11-17 天气时钟状态预览 */
+        {"/api/wxdebug", HTTP_POST, HandleWxDebug, nullptr},
+        {"/api/wxstate", HTTP_GET, HandleWxState, nullptr}, /* 2026-11-17 只读：当前渲染状态 */
+        {"/api/wxstate", HTTP_POST, HandleWxState, nullptr},
+        {"/api/timer", HTTP_GET, HandleTimer, nullptr}, /* 2026-11-20 定时提醒 */
+        {"/api/timer", HTTP_POST, HandleTimer, nullptr},
+        {"/api/chat", HTTP_GET, HandleChat, nullptr}, /* 2026-11-20 打字聊天 */
+        {"/api/chat", HTTP_POST, HandleChat, nullptr},
+        {"/api/log", HTTP_GET, HandleLog, nullptr}, /* 2026-11-20 最近日志（不用串口） */
     };
     for (const auto& r : routes) {
         /* 必须检查：超过 max_uri_handlers 时这里返回 HANDLERS_FULL，
@@ -2039,7 +2927,9 @@ bool StartWebServer() {
                  (int)(ip_info.ip.addr & 0xff), (int)((ip_info.ip.addr >> 8) & 0xff),
                  (int)((ip_info.ip.addr >> 16) & 0xff), (int)((ip_info.ip.addr >> 24) & 0xff));
     } else {
-        ESP_LOGI(TAG, "控制页已就绪（还没拿到 IP，联网后访问 http://<设备IP>/ 或 http://Xiaozhi-xxxx.local/）");
+        ESP_LOGI(TAG,
+                 "控制页已就绪（还没拿到 IP，联网后访问 http://<设备IP>/ 或 "
+                 "http://Xiaozhi-xxxx.local/）");
     }
     /* ⚠️ 2026-11-12：图传（81 口）**不在这里起**。它要 6KB 内部 RAM，
        常驻会把 mbedTLS 挤死（实测 esp-aes 分配失败 → WS 发不出去 → 连不上服务器）。

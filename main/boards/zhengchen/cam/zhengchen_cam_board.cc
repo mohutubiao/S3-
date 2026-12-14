@@ -1,24 +1,29 @@
-#include "wifi_board.h"
+#include <atomic>
+#include "application.h"
+#include "assets/lang_config.h"
 #include "audio/codecs/box_audio_codec.h"
-#include "display/lcd_display.h"
+#include "button.h"
+#include "cam_stream.h"  // 图传（81 口独立 httpd）：配网时要停掉让内存
+#include "car_action.h"  // 动作预设/序列调度（移植 C3MINI 那套 self.car.act）
+#include "config.h"
 #include "dafeiyu_display.h"
 #include "dafeiyu_web.h"
-#include "cam_stream.h"         // 图传（81 口独立 httpd）：配网时要停掉让内存
-#include "application.h"
-#include "button.h"
-#include "led/single_led.h"     // 框架 Led 基类经它间接可用（彩灯用 ws2812_led.h）
-#include "ws2812_led.h"         // 板载 WS2812 彩灯（语音/网页控制）
-#include "esp_now_link.h"       // 小车语音遥控：self.car.move → ESP-NOW 发 C3 从机
-#include "car_action.h"         // 动作预设/序列调度（移植 C3MINI 那套 self.car.act）
-#include "config.h"
-#include "i2c_device.h"
+#include "diag_log.h"
+#include "display/lcd_display.h"
 #include "esp32_camera.h"
-#include "assets/lang_config.h"
+#include "esp_now_link.h"  // 小车语音遥控：self.car.move → ESP-NOW 发 C3 从机
+#include "i2c_device.h"
+#include "led/single_led.h"  // 框架 Led 基类经它间接可用（彩灯用 ws2812_led.h）
+#include "reminder.h"
+#include "wifi_board.h"
+#include "ws2812_led.h"  // 板载 WS2812 彩灯（语音/网页控制）
 
 #include <esp_log.h>
 #include <esp_timer.h>           // 进车模式后延迟启动 ESP-NOW 心跳
 #include <esp_wifi.h>            // esp_wifi_sta_get_ap_info：WiFi 真连上才启动 ESP-NOW
 #include <esp_system.h>          // esp_restart：菜单里的「重启」
+#include <esp_attr.h>            // RTC_NOINIT_ATTR：连续启动失败计数要活过复位
+#include <esp_sleep.h>           // 2026-11-19 低电保护：深睡 + 定时唤醒复查
 #include <esp_lcd_panel_vendor.h>
 #include <esp_sntp.h>
 #include <driver/i2c_master.h>
@@ -44,28 +49,9 @@
    这里记住单击发生时是不是待机态，双击撤销只在"确实是进入"时才做。 */
 static bool s_boot_click_from_idle = false;
 
-// ---------------------------------------------------------------- LCD 颜色模式（2026-11-04 反色修复开关）
-// 网页 /api/config?invert=0&rgb_swap=1 实时可切，NVS("lcd_display") 持久化。
-// 背景热切换继承 GameBox 的面板状态 / 部分面板 RGB-BGR 顺序相反，都能在这里拨正。
-//
-/* ✅ 本板（正辰/大飞鱼 320x240 ST7789）出厂默认颜色参数。
-   invert=1（面板需要反色指令才显示正色）。
-   rgb_swap=0（RGB 顺序，MADCTL BGR 位=0）。
-   ⚠️ 2026-11-06 最终定案（用户在控制页点「红蓝互换」后颜色立刻正确）：
-      正确值是 swap=0。11-05 记的「swap=1 正确」是误判（当时和 invert 的
-      修正混在一起观察了）。GameBox 侧同步逻辑已同升 color_ver=3。
-   ⚠️ 这两个数字是「别人烧录后第一眼看到的颜色」，改之前务必真机确认；
-      所有用到默认值的地方（静态初始化 / GetInt 缺省值）都必须引用这两个常量，
-      不要再写裸数字。 */
+// LCD 颜色固定为 INVON + RGB，不读取历史 NVS 颜色值。
+// 依据 docs/大肥鱼-LCD反色问题说明.md，不能沿用 GameBox 的 BGR 校准值。
 constexpr int kDefaultLcdInvert = 1;
-/* 2026-11-06 实测定案（用户网页「红蓝互换」后颜色立刻正确）：
-   这块 ST7789 要 RGB 顺序（MADCTL BGR=0），swap=1 是错的。
-   之前 v2 迁移写 swap=1 是误判，这里改回 0 并升 color_ver=3 强制覆盖。 */
-/* 2026-11-08 v4 定案：SWRESET 让面板每次都回真出厂 POR 态，实验证明
-   POR 正确参数 = invert=1 + BGR=1（11-06 的 swap=0 是在被污染状态校准的）。 */
-/* 2026-11-10 用户再次实测反色 → 回到 11-06 用户亲手点网页验证过的值：
-   RGB 顺序（BGR=0）。11-08 的 BGR=1 定案是混在 GameBox 的 bswap 逻辑里
-   一起校的，小智 esp_lcd 路径没有 bswap，不能照搬。 */
 constexpr int kDefaultLcdRgbSwap = 0;
 
 static esp_lcd_panel_handle_t s_lcd_panel = nullptr;
@@ -89,9 +75,14 @@ static void LcdApplyMadctl() {
     bool mv = landscape ? DISPLAY_SWAP_XY : DISPLAY_SWAP_XY_1;
     uint8_t madctl = (uint8_t)((my ? 0x80 : 0) | (mx ? 0x40 : 0) |
                                (mv ? 0x20 : 0) | (s_lcd_rgb_swap ? 0x08 : 0));
-    esp_lcd_panel_io_tx_param(s_lcd_panel_io, 0x36, (const uint8_t[]){madctl}, 1);
-    ESP_LOGI(TAG, "MADCTL 下发: 0x%02X (BGR=%d invert=%d) NVS rgb_swap=%d", madctl,
-             (madctl & 0x08) ? 1 : 0, s_lcd_invert, s_lcd_rgb_swap);
+    const esp_err_t err =
+        esp_lcd_panel_io_tx_param(s_lcd_panel_io, 0x36, (const uint8_t[]){madctl}, 1);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "MADCTL 下发失败: %s", esp_err_to_name(err));
+        return;
+    }
+    ESP_LOGI(TAG, "MADCTL 下发: 0x%02X (BGR=%d invert=%d，板级固定)", madctl,
+             (madctl & 0x08) ? 1 : 0, s_lcd_invert);
 }
 
 /* 2026-11-10 用户定案：DafeiyuSetLcdColorMode / Get 系列已删 ——
@@ -102,30 +93,18 @@ static void LcdApplyMadctl() {
    各补发一次全套颜色命令（INVOFF/INVON + MADCTL）—— 无论 GameBox 热切
    时哪条命令被总线残留吞掉，最终都会被纠正（重复发同一值无副作用）。 */
 static void LcdReapplyColor() {
-    if (s_lcd_panel == nullptr) return;
-    esp_lcd_panel_invert_color(s_lcd_panel, s_lcd_invert != 0);
-    LcdApplyMadctl();
-
-    /* v7 读回诊断：另建 2MHz 低速 panel_io（80MHz 下 SPI 读不可靠），
-       读 RDDPM/RDDMADCTL/RDDCOLMOD 与写入值对比 */
-    esp_lcd_panel_io_spi_config_t rd_cfg = {};
-    rd_cfg.cs_gpio_num = GPIO_NUM_NC;
-    rd_cfg.dc_gpio_num = GPIO_NUM_39;
-    rd_cfg.spi_mode = 0;
-    rd_cfg.pclk_hz = 2 * 1000 * 1000;
-    rd_cfg.trans_queue_depth = 1;
-    rd_cfg.lcd_cmd_bits = 8;
-    rd_cfg.lcd_param_bits = 8;
-    esp_lcd_panel_io_handle_t rd_io = nullptr;
-    if (esp_lcd_new_panel_io_spi(SPI3_HOST, &rd_cfg, &rd_io) == ESP_OK) {
-        uint8_t pm = 0, mad = 0, col = 0;
-        esp_err_t e1 = esp_lcd_panel_io_rx_param(rd_io, 0x0A, &pm, 1);
-        esp_err_t e2 = esp_lcd_panel_io_rx_param(rd_io, 0x0B, &mad, 1);
-        esp_err_t e3 = esp_lcd_panel_io_rx_param(rd_io, 0x0C, &col, 1);
-        ESP_LOGW(TAG, "PANEL RD: err=%d/%d/%d PM=0x%02X MADCTL=0x%02X COLMOD=0x%02X (期望 BGR=0 COLMOD=0x55)",
-                 (int)e1, (int)e2, (int)e3, pm, mad, col);
-        esp_lcd_panel_io_del(rd_io);
+    if (s_lcd_panel == nullptr)
+        return;
+    // 与 LVGL 刷新互斥，避免打断 SPI polling 事务。
+    if (!lvgl_port_lock(100))
+        return;
+    const esp_err_t err = esp_lcd_panel_invert_color(s_lcd_panel, s_lcd_invert != 0);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "INVON 补发失败: %s", esp_err_to_name(err));
     }
+    LcdApplyMadctl();
+    // MISO 未接，不能读回寄存器；只使用初始化时建立的 panel IO 补发。
+    lvgl_port_unlock();
 }
 
 static void LcdScheduleColorReapply() {
@@ -249,6 +228,32 @@ static void StartSntpAndWeb() {
     ESP_LOGW(TAG, "控制页暂未启动（配网模式占着 80 端口），每 3 秒重试一次");
 }
 
+/* ══ 2026-11-19 低电 / 启动循环保护（移植 1.54tft-dafeiyu）══════════════
+   用户实测：电池快没电时主机会**反复重启**。机理是掉电复位，不是软件 bug：
+     开机时电流小 → 能启动 → 一开屏幕背光/功放/WiFi 发射，瞬间几百 mA
+     → 电压塌到 Brownout 阈值以下 → 芯片复位 → 又能启动 → 再塌。
+   软件拦不住"复位"本身，只能在下一次启动的**最早期**主动退场：
+     A. 电压自检：raw < kPowerGuardRawMin（≈5%）且没在充电 → 直接深睡；
+     B. 连续启动计数：连着 3 次都没活到"健康点"（15 秒）→ 判定为崩溃/掉电
+        循环 → 深睡，避免无限刷机、也避免把锂电池放到过放。
+   深睡带 60 秒定时唤醒复查：插上充电器最多一分钟自己就开机，不用按复位。
+   想彻底让它在低电时开不了机，只有硬件低压截止（电池保护板）能做到。 */
+static constexpr uint32_t kPowerGuardMagic   = 0x50554731u;  /* "PGU1" */
+static constexpr uint32_t kPowerGuardMaxFail = 3;    /* 连续 3 次没站住就保护 */
+static constexpr uint32_t kPowerGuardRawMin  = 2060; /* ≈5%（表：0%=2030 20%=2134）*/
+/* 采样值低到离谱（<1900）不是"电池快没电"，更像**没装电池/分压没接**：
+   ADC 悬空会读到底。这种不能拦，否则用 USB 供电的开发板会被误判成低电、
+   开机就睡。真电池掉到 2.9V 以下时，板子根本跑不到这段代码。 */
+static constexpr uint32_t kPowerGuardRawFloor = 1900;
+static constexpr uint32_t kPowerGuardHealthySec = 15;  /* 活过这么久算"站住" */
+static constexpr uint32_t kPowerGuardWakeSec    = 60;  /* 深睡后多久复查一次 */
+
+/* ⚠️ RTC_NOINIT 段：普通复位、掉电复位、深睡都不会清零，只有真正断电才丢。
+   所以必须配 magic 校验 —— 第一次上电读到的可能是随机值。
+   ⚠️ 千万不要在这里写初始化器，否则会从 .rtc_noinit 挪走。 */
+RTC_NOINIT_ATTR static uint32_t g_pg_magic;
+RTC_NOINIT_ATTR static uint32_t g_pg_fail_boots;
+
 class ZhengchenCamBoard : public WifiBoard {
 private:
     i2c_master_bus_handle_t i2c_bus_;
@@ -256,6 +261,12 @@ private:
     Button boot_button_;
     Button volume_up_button_;
     Button volume_down_button_;
+    /* 2026-11-17（借鉴 1.54tft-dafeiyu）：菜单确认发生在 OnPressDown（按下即确认），
+       但松手时 iot_button 仍会补发一次 CLICK，OnClick 尾巴上的 ToggleChatState
+       就把设备又唤醒了 —— 用户现象是「菜单里选完后设备自己又叫了一声」。
+       这里记「本次按下已被菜单消费」：按下时清零，任一消费点（菜单确认/列表确认/
+       对话中长按）置位，同一次按下的后续 CLICK / LONG_PRESS 全部丢弃。 */
+    volatile bool boot_key_consumed_ = false;
     LcdDisplay* display_ = nullptr;
     Pca9557* pca9557_;
     /* ⚠️ 2026-11-11 必须初始化为 nullptr：小車模式走 InitializeCamera() 的
@@ -276,10 +287,16 @@ private:
        NVS「screen/standby_min」，这里每秒取内存缓存（不读 NVS）。
        0 = 关闭该功能。 */
     static constexpr int kStandbyDimBrightness = 3;   // 1~100，越小越暗
+    static constexpr int kStandbyOffMinutes = 10;
     esp_timer_handle_t standby_timer_ = nullptr;
     int standby_ticks_ = 0;        // 连续 idle 的秒数
     int standby_min_seen_ = -1;    // 上次看到的分钟数（网页改了就重新计时）
     bool standby_dimmed_ = false;
+    bool standby_off_ = false;
+
+    // 状态回调只记录目标，定时器负责下发，避免阻塞应用/音频任务。
+    std::atomic<int> head_state_nod_{-1};
+    int head_sent_nod_ = -2;
 
     void InitializeI2c() {
         // Initialize I2C peripheral
@@ -315,16 +332,50 @@ private:
     /* 结束省电 + 重新计时。按键处理里先调它，保证菜单/唤醒时屏幕是亮的。 */
     void WakeScreenFromStandby() {
         standby_ticks_ = 0;
-        if (standby_dimmed_) {
+        if (standby_dimmed_ || standby_off_) {
             standby_dimmed_ = false;
+            standby_off_ = false;
             GetBacklight()->RestoreBrightness();
             ESP_LOGI(TAG, "待机省电：唤醒，恢复亮度");
+        }
+    }
+
+    void SyncHeadWithDeviceState(DeviceState state) {
+        switch (state) {
+            case kDeviceStateIdle:
+                head_state_nod_.store(118);
+                break;
+            case kDeviceStateConnecting:
+            case kDeviceStateListening:
+            case kDeviceStateSpeaking:
+                head_state_nod_.store(90);
+                break;
+            default:
+                break;
+        }
+    }
+
+    void TrySendHeadPose() {
+        if (!car_mode_)
+            return;
+        if (car_action::Busy()) {
+            head_sent_nod_ = -2;
+            return;
+        }
+        const int want = head_state_nod_.load();
+        if (want <= 0 || want == head_sent_nod_)
+            return;
+        // action 17 更新从机默认姿态，停车后仍保持待机低头。
+        if (EspNowLink::Get().SendHead(17, 1, car_action::kHeadSpeedPct, want, 90)) {
+            head_sent_nod_ = want;
+            ESP_LOGI(TAG, "头部姿态跟随状态：nod=%d", want);
         }
     }
 
     void StandbyDimTick() {
         auto& app = Application::GetInstance();
         auto* d = static_cast<DafeiyuDisplay*>(GetDisplay());
+        TrySendHeadPose();
         /* 活跃条件：不在 idle、菜单/模式选择开着、正在图传 —— 都不许变暗 */
         const bool busy = !app.CanEnterSleepMode() ||
                           (d != nullptr && (d->MenuIsOpen() || d->ModeSelectActive())) ||
@@ -340,20 +391,25 @@ private:
             WakeScreenFromStandby();
             return;
         }
-        if (minutes <= 0) {                 // 网页关掉了这个功能
-            if (standby_dimmed_) {
+        if (minutes <= 0) {
+            if (standby_dimmed_ || standby_off_)
                 WakeScreenFromStandby();
-            }
             return;
         }
-        if (standby_dimmed_) {
-            return;                         // 已经暗了，别每秒重复下发
-        }
-        if (++standby_ticks_ >= minutes * 60) {
+        const int off_minutes = minutes > kStandbyOffMinutes ? minutes : kStandbyOffMinutes;
+        // 到第二级后饱和计数，长期待机也不会整数溢出。
+        if (standby_ticks_ < off_minutes * 60)
+            ++standby_ticks_;
+        if (!standby_dimmed_ && standby_ticks_ >= minutes * 60) {
             standby_dimmed_ = true;
-            GetBacklight()->SetBrightness(kStandbyDimBrightness);   // 不写 NVS，只是临时变暗
+            GetBacklight()->SetBrightness(kStandbyDimBrightness);
             ESP_LOGW(TAG, "待机 %d 分钟，屏幕降到最暗（亮度 %d）",
                      minutes, kStandbyDimBrightness);
+        }
+        if (!standby_off_ && standby_ticks_ >= off_minutes * 60) {
+            standby_off_ = true;
+            GetBacklight()->SetBrightness(0);
+            ESP_LOGW(TAG, "待机 %d 分钟，熄屏省电（背光 0）", off_minutes);
         }
     }
 
@@ -388,6 +444,12 @@ private:
 
         boot_button_.OnClick([this, mode_select_key]() {
             WakeScreenFromStandby();   // 按任意键先亮屏（可能正处在待机省电）
+            /* 本次按下已经在 OnPressDown 里用于菜单确认：松手这一下 CLICK
+               绝不能再落到下面的 ToggleChatState，否则菜单选完设备自己又唤醒。 */
+            if (boot_key_consumed_) {
+                ESP_LOGI(TAG, "BOOT：本次按下已用于菜单，忽略后续 CLICK");
+                return;
+            }
             auto& app = Application::GetInstance();
             if (mode_select_key(DafeiyuDisplay::kModeConfirm)) {
                 return;
@@ -443,7 +505,9 @@ private:
             if (is_first_boot) {
                 ESP_LOGI(TAG, "首次启动，启用双击拍照功能");
                 auto camera = GetCamera();
-                if (!camera->Capture()) {
+                if (camera == nullptr) {
+                    ESP_LOGW(TAG, "相机不可用，跳过双击拍照并清除首次启动标志");
+                } else if (!camera->Capture()) {
                     ESP_LOGE(TAG, "Camera capture failed");
                 }
                 settings.SetInt(FIRST_BOOT_KEY, 0);
@@ -476,34 +540,57 @@ private:
            就是配网，比菜单更要紧，这个入口不能丢。配网也搬进了菜单里。 */
         boot_button_.OnLongPress([this, mode_select_key]() {
             WakeScreenFromStandby();   // 长按开菜单前先亮屏，否则菜单在暗屏上看不清
+            /* 同 OnClick：这次按下已经在 OnPressDown 里被菜单确认消费掉了 */
+            if (boot_key_consumed_) {
+                ESP_LOGI(TAG, "BOOT：本次按下已用于菜单，忽略后续 LONG_PRESS");
+                return;
+            }
             if (mode_select_key(DafeiyuDisplay::kModeConfirm)) {
+                boot_key_consumed_ = true;   // 松手那下 CLICK 不能再叫醒设备
                 return;
             }
             auto* d = static_cast<DafeiyuDisplay*>(GetDisplay());
-            /* ⚠️ 2026-11-11 顺序铁律：小车模式的退出判断必须排在配网之前。
-               之前在 starting 状态下一律进配网 —— 用户重启进小车模式后
-               （设备还没连上、状态仍是 starting）长按就弹配网，退不出去。
-               小车模式是独立显示模式，长按语义只有「退出」一个，不看设备状态。 */
-            if (car_mode_) {
-                Settings s("lcd_display", true);
-                s.SetInt("car_mode", 0);
-                s.SetInt("ui_mode", 0);   /* 2026-11-15 退出小车 = 回主题模式 */
-                /* 2026-11-13：还原进小车前方向，不要硬掰横屏 */
-                s.SetInt("lcd_mode", s.GetInt("car_prev_lcd", 1) != 0 ? 1 : 0);
-                s.Commit();
-                ESP_LOGW(TAG, "长按 BOOT：退出小车模式，已落盘，重启生效");
-                vTaskDelay(pdMS_TO_TICKS(150));
-                esp_restart();
+
+            /* 2026-11-17（借鉴 1.54tft-dafeiyu）：对话中长按 BOOT 不许弹菜单。
+               只挡这三个对话态 —— starting / 配网 / 升级 仍要走下面的配网入口，
+               否则刷完机第一件事（配网）就进不去了。
+               ⚠️ 关键：这里**不能直接吞掉按键**。用户说长话时按住 1 秒触发的是
+               长按，如果只 return，就会表现成「按一次打断不了，得按两次」。
+               所以仍按单击语义执行一次 ToggleChatState（= 打断/退出对话）。 */
+            const auto state = Application::GetInstance().GetDeviceState();
+            if (state == kDeviceStateConnecting || state == kDeviceStateListening ||
+                state == kDeviceStateSpeaking) {
+                boot_key_consumed_ = true;   /* 松手那下 CLICK 不再重复触发 */
+                ESP_LOGI(TAG, "BOOT 长按：对话中不弹菜单，按单击语义执行（打断/退出）");
+                Application::GetInstance().ToggleChatState();
                 return;
             }
-            if (d == nullptr ||
-                Application::GetInstance().GetDeviceState() == kDeviceStateStarting) {
+
+            /* ⚠️ 顺序铁律：小车模式的判断必须排在配网之前。
+               之前在 starting 状态下一律进配网 —— 用户重启进小车模式后
+               （设备还没连上、状态仍是 starting）长按就弹配网，退不出去。
+               2026-11-19 用户定案：小车模式下长按**只弹菜单**，不再直接写 NVS 重启；
+               菜单里也不放「退出小车」（退出走开机模式选择 / 网页）。
+               菜单里的「退出」只是收起菜单。
+               ⚠️ 这里只置请求位，LVGL 对象必须在 display tick 里建（按键任务碰 LVGL 会崩）。 */
+            if (car_mode_) {
+                if (d != nullptr) {
+                    boot_key_consumed_ = true;
+                    d->MenuRequest(d->MenuIsOpen() ? DafeiyuDisplay::kMenuClose
+                                                   : DafeiyuDisplay::kMenuOpen);
+                }
+                return;
+            }
+
+            if (d == nullptr || state == kDeviceStateStarting) {
+                boot_key_consumed_ = true;
                 EnterConfigMode();
                 return;
             }
             /* 2026-11-06 时钟已是常驻主题，长按不再「先退出时钟」：
                直接开关菜单（退出时钟 = 菜单里选别的主题）。
                菜单浮层会提到时钟之上，见 ApplyMenuRequest 的 kMenuOpen。 */
+            boot_key_consumed_ = true;
             d->MenuRequest(d->MenuIsOpen() ? DafeiyuDisplay::kMenuClose
                                            : DafeiyuDisplay::kMenuOpen);
         });
@@ -516,14 +603,28 @@ private:
            ⚠️ 单击/长按里的菜单分支必须直接 return，否则一次按键走两格。 */
         volume_up_button_.OnPressDown([this]() {
             auto* md = static_cast<DafeiyuDisplay*>(GetDisplay());
-            if (md != nullptr && md->MenuIsOpen()) {
+            if (md == nullptr)
+                return;
+            if (md->ModeSelectActive()) {
+                WakeScreenFromStandby();
+                md->ModeSelectRequest(DafeiyuDisplay::kModeUp);
+                return;
+            }
+            if (md->MenuIsOpen()) {
                 WakeScreenFromStandby();
                 md->MenuRequest(DafeiyuDisplay::kMenuUp);
             }
         });
         volume_down_button_.OnPressDown([this]() {
             auto* md = static_cast<DafeiyuDisplay*>(GetDisplay());
-            if (md != nullptr && md->MenuIsOpen()) {
+            if (md == nullptr)
+                return;
+            if (md->ModeSelectActive()) {
+                WakeScreenFromStandby();
+                md->ModeSelectRequest(DafeiyuDisplay::kModeDown);
+                return;
+            }
+            if (md->MenuIsOpen()) {
                 WakeScreenFromStandby();
                 md->MenuRequest(DafeiyuDisplay::kMenuDown);
             }
@@ -531,21 +632,20 @@ private:
         /* 菜单里的 BOOT 确认同理：按下即确认。菜单没开时按下什么都不做，
            单击/长按语义完全不变。 */
         boot_button_.OnPressDown([this]() {
+            boot_key_consumed_ = false;   // 新的一次按下，从干净状态开始
             auto* d = static_cast<DafeiyuDisplay*>(GetDisplay());
-            if (d != nullptr && d->MenuIsOpen()) {
+            if (d != nullptr && d->MenuIsOpen() && !d->ModeSelectActive()) {
                 WakeScreenFromStandby();
+                boot_key_consumed_ = true;   // 本次按下已用于确认，松手 CLICK 不能再唤醒
                 d->MenuRequest(DafeiyuDisplay::kMenuConfirm);
             }
         });
 
         /* 菜单打开时，音量键变成「上下移动光标」；没开菜单就是原来的调音量。 */
-        volume_up_button_.OnClick([this, mode_select_key]() {
+        volume_up_button_.OnClick([this]() {
             WakeScreenFromStandby();
-            if (mode_select_key(DafeiyuDisplay::kModeUp)) {
-                return;
-            }
             auto* md = static_cast<DafeiyuDisplay*>(GetDisplay());
-            if (md != nullptr && md->MenuIsOpen()) {
+            if (md != nullptr && (md->ModeSelectActive() || md->MenuIsOpen())) {
                 /* 已在 OnPressDown 里移动过，不能再动一次 */
                 return;
             }
@@ -556,29 +656,26 @@ private:
             }
             GetDisplay()->ShowNotification(Lang::Strings::VOLUME + std::to_string(volume/10));
             codec->SetOutputVolume(volume);
-            
+            if (md != nullptr)
+                md->ShowCarVolumeHint(volume / 10);
         });
 
-        volume_up_button_.OnLongPress([this, mode_select_key]() {
+        volume_up_button_.OnLongPress([this]() {
             WakeScreenFromStandby();
-            if (mode_select_key(DafeiyuDisplay::kModeUp)) {
-                return;
-            }
             auto* md = static_cast<DafeiyuDisplay*>(GetDisplay());
-            if (md != nullptr && md->MenuIsOpen()) {
+            if (md != nullptr && (md->ModeSelectActive() || md->MenuIsOpen())) {
                 return;   // 移动已在 OnPressDown 处理，长按不再重复
             }
             GetAudioCodec()->SetOutputVolume(100);
             GetDisplay()->ShowNotification(Lang::Strings::MAX_VOLUME);
+            if (md != nullptr)
+                md->ShowCarVolumeHint(10);
         });
 
-        volume_down_button_.OnClick([this, mode_select_key]() {
+        volume_down_button_.OnClick([this]() {
             WakeScreenFromStandby();
-            if (mode_select_key(DafeiyuDisplay::kModeDown)) {
-                return;
-            }
             auto* md = static_cast<DafeiyuDisplay*>(GetDisplay());
-            if (md != nullptr && md->MenuIsOpen()) {
+            if (md != nullptr && (md->ModeSelectActive() || md->MenuIsOpen())) {
                 return;
             }
             auto codec = GetAudioCodec();
@@ -588,19 +685,20 @@ private:
             }
             codec->SetOutputVolume(volume);
             GetDisplay()->ShowNotification(Lang::Strings::VOLUME + std::to_string(volume/10));
+            if (md != nullptr)
+                md->ShowCarVolumeHint(volume / 10);
         });
 
-        volume_down_button_.OnLongPress([this, mode_select_key]() {
+        volume_down_button_.OnLongPress([this]() {
             WakeScreenFromStandby();
-            if (mode_select_key(DafeiyuDisplay::kModeDown)) {
-                return;
-            }
             auto* md = static_cast<DafeiyuDisplay*>(GetDisplay());
-            if (md != nullptr && md->MenuIsOpen()) {
+            if (md != nullptr && (md->ModeSelectActive() || md->MenuIsOpen())) {
                 return;
             }
             GetAudioCodec()->SetOutputVolume(0);
             GetDisplay()->ShowNotification(Lang::Strings::MUTED);
+            if (md != nullptr)
+                md->ShowCarVolumeHint(0);
         });
 
         /* 双击音量 +/- 切换主题（2026-11-01 用户要求）。
@@ -609,12 +707,22 @@ private:
             auto* d = static_cast<DafeiyuDisplay*>(GetDisplay());
             /* 字幕模式下屏上只有文字，切主题看不见却会改 NVS 记忆 → 直接忽略 */
             if (d != nullptr && !d->MenuIsOpen() && !d->ModeSelectActive() &&
-                d->UiModeId() != DafeiyuDisplay::kUiSubtitle) { d->SwitchTheme(+1); }
+                d->UiModeId() != DafeiyuDisplay::kUiSubtitle) {
+                if (d->ClockModeVisible())
+                    d->NextClockStyle(+1);
+                else
+                    d->SwitchTheme(+1);
+            }
         });
         volume_down_button_.OnDoubleClick([this]() {
             auto* d = static_cast<DafeiyuDisplay*>(GetDisplay());
             if (d != nullptr && !d->MenuIsOpen() && !d->ModeSelectActive() &&
-                d->UiModeId() != DafeiyuDisplay::kUiSubtitle) { d->SwitchTheme(-1); }
+                d->UiModeId() != DafeiyuDisplay::kUiSubtitle) {
+                if (d->ClockModeVisible())
+                    d->NextClockStyle(-1);
+                else
+                    d->SwitchTheme(-1);
+            }
         });
 
         /* 菜单里的板级动作：配网 / 重启。
@@ -729,12 +837,8 @@ private:
         esp_lcd_panel_dev_config_t panel_config = {};
         panel_config.reset_gpio_num = GPIO_NUM_NC;
         panel_config.bits_per_pixel = 16;
-        // 颜色模式（反色/红蓝互换）存 NVS，网页可实时改
+        // NVS 仅用于界面模式和方向；颜色固定为 invert=1、BGR=0。
         Settings lcd_settings("lcd_display", true);
-        /* 2026-11-10 用户定案：颜色参数修死，不读 NVS —— 网页改出来的错值
-           一旦进 NVS 每次启动都生效，就是红蓝反色反复出现的帮凶。
-           参数 = 11-08 真机定案（SWRESET+硬复位 → 面板恒回 POR 态，
-           POR 正确参数 = invert=1 + BGR=1），配下方 3s/8s 双重补发兜底。 */
         s_lcd_invert = kDefaultLcdInvert;
         s_lcd_rgb_swap = kDefaultLcdRgbSwap;
         panel_config.rgb_ele_order = s_lcd_rgb_swap ? LCD_RGB_ELEMENT_ORDER_BGR
@@ -759,6 +863,9 @@ private:
         vTaskDelay(pdMS_TO_TICKS(150));        // ST7789 复位后需等 >120ms 再发命令
 
         esp_lcd_panel_init(panel);
+        // 与同板 GameBox 初始化一致，显式退出仅保留 8 色的面板 idle 模式。
+        ESP_ERROR_CHECK(esp_lcd_panel_io_tx_param(panel_io, 0x38, nullptr, 0));
+        ESP_LOGI(TAG, "LCD IDMOFF 已发送：退出 8 色模式");
         esp_lcd_panel_invert_color(panel, s_lcd_invert != 0);
         /* ⚠️ 2026-11-08 黑屏修复：ST7789 上电/复位后处于「显示关闭」态，
            esp_lcd 的 panel_init 只发 SLPOUT 不发 DISPON —— 之前一直靠开机
@@ -798,10 +905,6 @@ private:
            之前跑 —— LVGL 任务一旦启动就会自己刷屏，菜单线程再直接画 panel 会和它
            抢 SPI 总线，实测直接卡死在菜单里。 */
         LcdApplyMadctl();
-        /* 2026-11-08 升级为双重补发（3 秒 + 8 秒，invert+MADCTL 全套）：
-           替代 11-06 只补 MADCTL 的单保险 —— 反色从 GameBox 热切复发，
-           根因是热重启时总线残留吞命令，补发两次彻底兜住。 */
-        LcdScheduleColorReapply();
         /* 2026-11-08 菜单职责移交 GameBox（独立菜单）：小智开机直接启动，
            不再显示固件选择列表。
            ⚠️ 黑屏第二环：菜单原来还有 SetBrightness(80) 先开背光 ——
@@ -821,6 +924,10 @@ private:
             display_ = new DafeiyuDisplay(panel_io, panel,
                                         DISPLAY_WIDTH_1, DISPLAY_HEIGHT_1, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X_1, DISPLAY_MIRROR_Y_1, DISPLAY_SWAP_XY_1);
         }
+
+        /* 显示构造完成、LVGL 锁就绪后，再调度 3 秒 / 8 秒补发 invert + MADCTL，
+           避免慢启动时回调先于 lvgl_port_init() 执行。 */
+        LcdScheduleColorReapply();
 
         /* 2026-11-10 小车模式：启动即让全屏眼睛接管（守卫在显示层 OnTick）。 */
         if (car_mode_) {
@@ -938,47 +1045,6 @@ private:
     void InitializePetTools() {
         auto& mcp = McpServer::GetInstance();
 
-        /* 2026-11-10 小车模式语音开关：用户说「进入/退出小车模式」时调用。
-           切换 = 写 NVS（car_mode + lcd_mode）+ 重启生效（与菜单「小车」同款）。 */
-        mcp.AddTool("self.car.mode",
-            "进入或退出小车模式（竖屏大眼睛界面，用于遥控小车）。"
-            "用户说「进入小车模式」「打开小车模式」「去开小车」时 action=enter；"
-            "说「退出小车模式」「关闭小车模式」「回到正常模式」「退出小车」时 action=exit。"
-            "切换会重启设备，需要几秒，属正常现象。",
-            PropertyList({Property("action", kPropertyTypeString)}),
-            [this](const PropertyList& properties) -> ReturnValue {
-                auto action = properties["action"].value<std::string>();
-                bool entering;
-                if (action == "enter") {
-                    entering = true;
-                } else if (action == "exit") {
-                    entering = false;
-                } else {
-                    return std::string("参数无效：请用 enter 或 exit");
-                }
-                if (entering == car_mode_) {
-                    return std::string(entering ? "已经在小车模式里了" : "现在不在小车模式");
-                }
-                Settings s("lcd_display", true);
-                /* 2026-11-13：进小车前记住方向，退出还原。
-                   （原来不分 enter/exit 一律写 0 → 退出后还是竖屏；
-                     后来改成 0/1 → 又把主题竖屏硬掰成横屏，两个都不对。） */
-                if (entering) {
-                    s.SetInt("car_prev_lcd", s.GetInt("lcd_mode", 1) != 0 ? 1 : 0);
-                }
-                s.SetInt("car_mode", entering ? 1 : 0);
-                s.SetInt("ui_mode", entering ? 1 : 0);   /* 2026-11-15 与 car_mode 同步 */
-                s.SetInt("lcd_mode", entering ? 0
-                         : (s.GetInt("car_prev_lcd", 1) != 0 ? 1 : 0));
-                /* ⚠️ 2026-11-10：必须显式落盘再重启（同菜单路径的坑）。 */
-                s.Commit();
-                ESP_LOGW(TAG, "语音：%s小车模式（竖屏=%d），已落盘，重启生效",
-                         entering ? "进入" : "退出", entering ? 1 : 0);
-                vTaskDelay(pdMS_TO_TICKS(150));
-                esp_restart();
-                return true;   /* 不会真正返回（已重启） */
-            });
-
         /* ── 2026-11-13 屏幕方向（主题模式横竖屏）──
            ⚠️ 用户说「竖屏模式」时，AI 以前会误以为要进小车模式（小车也是竖的）。
            这里明确：只切主题显示方向，不进小车模式。
@@ -1015,8 +1081,11 @@ private:
            从机只吃单步 {steer,throttle,ms}，拆段/节奏全在 car_action 里做。
            旧版只有 5 个动作（前进/后退/左/右/停），「转个圈」「扭一扭」「跳个舞」
            「往前挪一点」这类说法模型根本没法表达 —— 这就是"动作理解不够"的根因。 */
-        mcp.AddTool("self.car.move",
-            "控制小车动作。根据用户说的话选一个 action：\n"
+        mcp.AddTool(
+            "self.car.move",
+            "控制小车动作（真的让车走 / 转 / 跳舞）。根据用户说的话选一个 action：\n"
+            "用户说「跳舞」「跳个舞」「来一段」「扭一段」时，一律用 action=dance ——"
+            "这是让车真正动起来的唯一工具；不要用 self.pet.set_theme 代替。\n"
             "位移类：\n"
             "  forward        前进、往前走、往前开（默认 1.5 秒）\n"
             "  backward       后退、倒车、往后退（1.5 秒）\n"
@@ -1028,6 +1097,13 @@ private:
             "  quick_backward 往后挪一点、退一点（0.3 秒）\n"
             "  wiggle         扭一扭、左右摇一摇、晃两下（0.8 秒）\n"
             "  dance          跳舞、跳个舞、来一段（默认 1.1 秒）\n"
+            "  zombie         僵尸模式、僵尸步：左右轮交替各转 0.5 秒，低头随对应轮子左右看；"
+            "默认 6 秒，结束自动停，不重启，不切换开机模式\n"
+            "  left_wheel_forward / left_wheel_backward  "
+            "只让左轮向前/向后转，右轮停止（默认1.5秒）\n"
+            "  right_wheel_forward / right_wheel_backward  "
+            "只让右轮向前/向后转，左轮停止（默认1.5秒）\n"
+            "用户明确说「只转一个轮子」时必须用对应 wheel 动作，不要用 turn 或 spin。\n"
             "  stop           停、停下、别动、站住、停下别走\n"
             "情绪类（会连带做一个小车体动作配合表情）：\n"
             "  happy / loving / excited / wake_up / sad / angry / surprised /"
@@ -1036,16 +1112,26 @@ private:
             "改用 self.car.sequence，不要连调本工具。\n"
             "Args:\n"
             "  `action`: 上面任一名字\n"
-            "  `duration_ms`: 可选，0 = 用动作默认时长；用户说「走 3 秒」「跳 5 秒」时填 3000 / 5000\n"
+            "  `duration_ms`: 可选，0 = 用动作默认时长；用户说「走 3 秒」「跳 5 秒」时填 3000 / "
+            "5000。"
+            "zombie 按完整的左右轮 1 秒周期执行，范围 1~10 秒，向下取整\n"
             "调用后必须开口说一句很短的口语（8 个字以内、带点情绪），例如："
-            "「走喽～」「倒车小心」「转起来咯」「好，停住」。不要复述参数，不要说「正在为您执行」。\n",
+            "「走喽～」「倒车小心」「转起来咯」「好，停住」。不要复述参数，不要说「正在为您执行」。"
+            "\n",
             PropertyList({
                 Property("action", kPropertyTypeString),
                 Property("duration_ms", kPropertyTypeInteger, 0, 0, 10000),
             }),
-            [](const PropertyList& properties) -> ReturnValue {
+            [this](const PropertyList& properties) -> ReturnValue {
                 auto action = properties["action"].value<std::string>();
                 int ms = properties["duration_ms"].value<int>();
+
+                // ESP-NOW 始终启动，动作仍须由小车模式放行。
+                if (!car_mode_) {
+                    return std::string("{\"success\": false, \"message\": \"当前不是小车模式，"
+                                       "小车控制已停用。要开车请先从系统选择列表进入小车模式"
+                                       "（会重启设备），不要直接驱动电机\"}");
+                }
 
                 if (action == "stop") {
                     car_action::Stop();
@@ -1054,8 +1140,9 @@ private:
                                        "\"reply_hint\": \"用一句很短的口语回应，例如：好，停住\"}");
                 }
                 if (!car_action::Run(action.c_str(), ms)) {
-                    return std::string("{\"success\": false, \"message\": \"不认识这个动作名，"
-                                       "请跟用户说一句「这个动作我还不会」\"}");
+                    return std::string(
+                        "{\"success\": false, \"message\": \"动作名无效或动作任务不可用，"
+                        "动作未开始\"}");
                 }
                 ESP_LOGI(TAG, "语音动作: %s dur=%d", action.c_str(), ms);
                 std::string out = "{\"success\": true, \"message\": \"动作已开始：";
@@ -1066,7 +1153,8 @@ private:
 
         /* 组合动作：一次下发多步，步与步之间无缝（对应 C3MINI 的 self.motor.sequence）。
            那边实测：连调 4 次单步中间会有缝，"跳舞"看起来一顿一顿。 */
-        mcp.AddTool("self.car.sequence",
+        mcp.AddTool(
+            "self.car.sequence",
             "一次下发多步动作，用于组合指令（「转个圈再回来」「先前进再左拐再停」）。"
             "组合动作优先用它，不要连续多次调 self.car.move。\n"
             "Args:\n"
@@ -1074,15 +1162,33 @@ private:
             "    steer    -100..100  正=右转；±100 且 throttle=0 = 原地转圈\n"
             "    throttle -100..100  正=前进\n"
             "    ms       100..5000  单段时长，最多 64 段，总时长建议 ≤15000\n"
+            "  `mix`: expo(默认，普通转弯)/linear(线性，单轮动作必须选它)。\n"
+            "    linear 时左轮=throttle+steer，右轮=throttle-steer；结束自动停车。\n"
+            "    单轮使用等量且绝对值至少25的转向/油门，避免低速死区使另一轮也转。\n"
+            "    只让左轮前转：mix=linear, steps=\"35,35,1000\"；只让右轮前转：\"-35,35,1000\"。\n"
+            "    左轮后转：\"-35,-35,1000\"；右轮后转：\"35,-35,1000\"，均须 mix=linear。\n"
             "示例：\n"
             "  原地转一圈：\"100,0,1500\"\n"
             "  绕个弯：\"60,70,1200;0,70,800\"\n"
             "  扭一扭：\"-70,35,200;70,35,200;-70,35,200;70,35,200\"\n"
             "调用后说一句很短的口语回应。\n",
-            PropertyList({Property("steps", kPropertyTypeString)}),
-            [](const PropertyList& properties) -> ReturnValue {
+            PropertyList({
+                Property("steps", kPropertyTypeString),
+                Property("mix", kPropertyTypeString, std::string("expo")),
+            }),
+            [this](const PropertyList& properties) -> ReturnValue {
                 auto steps = properties["steps"].value<std::string>();
-                if (!car_action::RunSequence(steps.c_str())) {
+                const auto mix = properties["mix"].value<std::string>();
+                if (mix != "expo" && mix != "linear") {
+                    return std::string(
+                        "{\"success\": false, \"message\": \"mix 只能是 expo 或 linear\"}");
+                }
+                if (!car_mode_) {
+                    return std::string(
+                        "{\"success\": false, \"message\": \"当前不是小车模式，"
+                        "小车控制已停用。要开车请先从系统选择列表进入小车模式\"}");
+                }
+                if (!car_action::RunSequence(steps.c_str(), mix == "linear")) {
                     return std::string("{\"success\": false, \"message\": \"steps 格式不对或超出限制，"
                                        "需要 steer,throttle,ms;... 格式\"}");
                 }
@@ -1092,12 +1198,13 @@ private:
             });
 
         mcp.AddTool("self.pet.set_theme",
-            "切换屏幕上的角色主题（表情/场景）。"
+            "只切换屏幕上的角色主题（表情/场景），车不会动。"
             "可选：idle(待机) walk(走路) cry(哭) happy(开心) think(思考) "
-            "angry(生气) eat(吃) yawn(困) dance(跳舞)。"
-            "当用户要你换表情/换场景时调用。",
+            "angry(生气) eat(吃) yawn(困) dance(屏幕切到跳舞画面)。\n"
+            "只在用户明确说「换个表情」「换个场景」「屏幕上的小人…」时才用；"
+            "用户说「跳舞」「跳个舞」想让车动起来时，必须改用 self.car.move(action=dance)。",
             PropertyList({Property("theme", kPropertyTypeString)}),
-            [](const PropertyList& properties) -> ReturnValue {
+            [this](const PropertyList& properties) -> ReturnValue {
                 auto name = properties["theme"].value<std::string>();
                 int id = -1;
                 if (name == "idle" || name == "待机")        id = PET_THEME_IDLE;
@@ -1118,6 +1225,14 @@ private:
                 }
                 d->SetThemeById(id);
                 ESP_LOGI(TAG, "MCP: 主题请求 -> %s(%d)", name.c_str(), id);
+                // 小车模式下误选屏幕 dance 时，补发真实车体动作兜底。
+                if (car_mode_ && id == PET_THEME_DANCE) {
+                    if (car_action::Run("dance", 0)) {
+                        ESP_LOGW(TAG, "主题 dance 落到车体：补发一次跳舞动作");
+                        return std::string("{\"success\": true, \"message\": \"小车开始跳舞\", "
+                                           "\"reply_hint\": \"用一句很短的口语回应，带点情绪\"}");
+                    }
+                }
                 return true;
             });
 
@@ -1149,12 +1264,16 @@ private:
                 }
                 /* 只说「跟着音乐律动」时不要顺手把用户已设的颜色改回默认蓝 */
                 if (dance && color == "#3D5AFE" && effect == "on") {
-                    ws2812_->Set("", -1, "on");
+                    if (!ws2812_->Set("", -1, "on")) {
+                        throw std::runtime_error(
+                            "LED setting failed: invalid color/effect or hardware output error");
+                    }
                     ws2812_->SetDanceMode(true);
                     return true;
                 }
                 if (!ws2812_->Set(color, brightness, effect)) {
-                    throw std::runtime_error("Invalid color or effect");
+                    throw std::runtime_error(
+                        "LED setting failed: invalid color/effect or hardware output error");
                 }
                 if (effect == "off") {
                     ws2812_->SetDanceMode(false);
@@ -1216,11 +1335,104 @@ private:
        原 ScheduleBootmenuEntry（每次上电回写 otadata 指向 GameBox 菜单）
        已整体移除；flash 上 ota_1/romfs 分区数据也已擦除。 */
 
+    /* ── 电源保护（见文件上方那段注释）──────────────────────────────── */
+
+    /** 判断要不要在开机阶段就退场。0=正常 1=低电 2=连续启动失败。
+        ⚠️ 必须在大电流外设（背光/功放/WiFi）起来之前调用，否则自己先把电压拉塌，
+           测到的数没意义，还可能直接掉电复位。 */
+    int PowerGuardEvaluate() {
+        /* ── B：连续启动计数 ── */
+        if (g_pg_magic != kPowerGuardMagic) {
+            g_pg_magic = kPowerGuardMagic;
+            g_pg_fail_boots = 0;      /* 真断电（拔电池/换电池）后重新开始记账 */
+            ESP_LOGW(TAG, "电源保护：首次上电（RTC 记账已重置）");
+        } else {
+            if (g_pg_fail_boots >= kPowerGuardMaxFail) {
+                ESP_LOGE(TAG, "电源保护：连续 %u 次启动都没活到 %u 秒，判定掉电循环",
+                         (unsigned)kPowerGuardMaxFail, (unsigned)kPowerGuardHealthySec);
+                return 2;
+            }
+            g_pg_fail_boots++;
+            ESP_LOGW(TAG, "电源保护：本次为第 %u 次启动，需稳定 %u 秒才清零",
+                     (unsigned)g_pg_fail_boots, (unsigned)kPowerGuardHealthySec);
+        }
+
+        /* ── A：电压自检 ── */
+        if (power_manager_->ReadChargingPin()) {
+            ESP_LOGW(TAG, "电源自检：检测到正在充电，跳过低电保护");
+            return 0;
+        }
+        const uint32_t raw = power_manager_->ReadRawAverageSync(5, 20);
+        if (raw == 0) {
+            /* 读不到就别乱拦：宁可正常开机，也不要因为一次采样失败开不了机 */
+            ESP_LOGW(TAG, "电源自检：ADC 采样失败，跳过低电保护");
+            return 0;
+        }
+        const uint32_t pct = PowerManager::RawToPercent(raw);
+        if (raw < kPowerGuardRawFloor) {
+            ESP_LOGW(TAG, "电源自检：raw=%u 低得不像真实电池（疑似未装电池/分压未接），跳过保护",
+                     (unsigned)raw);
+            return 0;
+        }
+        if (raw < kPowerGuardRawMin) {
+            ESP_LOGE(TAG, "电源自检：电量过低 raw=%u（约 %u%%），阈值 raw<%u",
+                     (unsigned)raw, (unsigned)pct, (unsigned)kPowerGuardRawMin);
+            return 1;
+        }
+        ESP_LOGW(TAG, "电源自检通过：raw=%u（约 %u%%）", (unsigned)raw, (unsigned)pct);
+        return 0;
+    }
+
+    /** 关背光 → 深睡（60 秒后定时唤醒复查）。不会返回。 */
+    void PowerGuardSleep(const char* why) {
+        ESP_LOGE(TAG, "电源保护：%s —— 关闭背光进入深睡，%u 秒后复查电量",
+                 why, (unsigned)kPowerGuardWakeSec);
+        /* 背光是常驻负载里最费电的一项，必须关掉再睡 */
+        GetBacklight()->SetBrightness(0);
+        vTaskDelay(pdMS_TO_TICKS(120));   /* 让日志走完串口、PWM 落定 */
+        esp_sleep_enable_timer_wakeup((uint64_t)kPowerGuardWakeSec * 1000ULL * 1000ULL);
+        esp_deep_sleep_start();
+    }
+
+    /** 活到"健康点"就把连续失败计数清零（由一次性 esp_timer 在任务里调） */
+    static void PowerGuardHealthyCb(void*) {
+        g_pg_fail_boots = 0;
+        ESP_LOGI(TAG, "电源保护：已稳定运行 %u 秒，失败计数清零",
+                 (unsigned)kPowerGuardHealthySec);
+    }
+
+    void StartPowerGuardHealthyTimer() {
+        esp_timer_create_args_t args = {
+            .callback = PowerGuardHealthyCb,
+            .arg = nullptr,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "pg_healthy",
+            .skip_unhandled_events = true,
+        };
+        esp_timer_handle_t t = nullptr;
+        if (esp_timer_create(&args, &t) != ESP_OK) {
+            ESP_LOGW(TAG, "电源保护：健康计时器创建失败（不影响开机）");
+            return;
+        }
+        esp_timer_start_once(t, (uint64_t)kPowerGuardHealthySec * 1000ULL * 1000ULL);
+    }
+
 public:
     ZhengchenCamBoard() : 
     boot_button_(BOOT_BUTTON_GPIO),
     volume_up_button_(VOLUME_UP_BUTTON_GPIO),
     volume_down_button_(VOLUME_DOWN_BUTTON_GPIO) {
+        /* ⚠️ 2026-11-19：低电自检必须是构造函数第一件事 —— 屏幕背光一开
+           就是几十 mA，低电时足够把电压拉到复位，后面再判就没意义了。 */
+        const int pg = PowerGuardEvaluate();
+        if (pg == 1) {
+            g_pg_fail_boots = 0;   /* 低电不算"崩溃"，别把计数喂满 */
+            PowerGuardSleep("电池电量过低，无法启动");
+        } else if (pg == 2) {
+            PowerGuardSleep("连续启动失败，疑似掉电循环或固件崩溃");
+        }
+
+        diaglog::Start();
         InitializeI2c();
         InitializeSpi();
         InitializeSt7789Display();
@@ -1230,8 +1442,15 @@ public:
 		InitializeController();
         InitializePetTools();
         GetBacklight()->RestoreBrightness();
-        InitializeStandbyDim();   // 待机省电：idle 超时降亮度（网页可配，默认 3 分钟）
+        InitializeStandbyDim();  // 待机两级省电：先降亮度，再关背光
+        remind::Start();
+        car_action::SetFidgetEnabled(car_mode_);
+        Application::GetInstance().SetDeviceStateCallback(
+            [this](DeviceState state) { SyncHeadWithDeviceState(state); });
+        SyncHeadWithDeviceState(Application::GetInstance().GetDeviceState());
         InitializePetExtras();
+        /* 活过 15 秒才算这次启动"站住了"，把连续失败计数清零（低电保护用） */
+        StartPowerGuardHealthyTimer();
     }
 
     virtual AudioCodec* GetAudioCodec() override {

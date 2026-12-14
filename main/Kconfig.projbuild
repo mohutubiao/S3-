@@ -1090,3 +1090,154 @@ menu "TAIJIPAI_S3_CONFIG"
 endmenu
 
 endmenu
+
+#——————————————— SH远程唤醒部分：平台接入配置 ———————————————
+# 接入 SHWSSP 平台（远程唤醒 / 开放平台设备接入）。
+# 这里就是全部可调参数；下面的默认值就是“SDK 重置”之后的样子。
+menu "SHWSSP 平台接入（远程唤醒 / 开放平台）"
+    config SHWSSP_DEVICE_SERVICE
+    bool "启用 SHWSSP 平台接入服务"
+    default y
+    help
+        接入 SHWSSP 平台，独立于设备主通信协议：
+          报名 -> 注册 -> WSS 长连接 -> 每 5 秒上报 -> 收命令回执。
+        收到唤醒指令时触发一轮 AI 对话（等同语音唤醒）。
+        接入协议在下面的 “SHWSSP_PROTOCOL” 里二选一。
+
+choice SHWSSP_PROTOCOL
+    prompt "SHWSSP 接入协议"
+    depends on SHWSSP_DEVICE_SERVICE
+    default SHWSSP_PROTOCOL_OPEN
+    help
+        开源协议：uuid + api_key 一次报名即拿到 device_secret，
+                  对应《开源设备接入_API开放平台完整指南_通用版.md》。
+        官方协议：uuid + ENROLL_TOKEN 签名报名，需要后台审批后领钥。
+
+config SHWSSP_PROTOCOL_OPEN
+    bool "开源 / API 开放平台（UUID + API_Key）"
+    help
+        在 https://xiaozhimcp.top/open-platform 创建 API Key（sh- 开头），
+        POST /api/device/enroll-with-key 报名，直接拿 device_secret。
+
+config SHWSSP_PROTOCOL_OFFICIAL
+    bool "官方授权协议（UUID + ENROLL_TOKEN 签名 + 审批）"
+    help
+        平台级 ENROLL_TOKEN 签名报名 -> 轮询审批 -> claim 领钥。
+        适合已有平台审批流程的批量固件。
+endchoice
+
+config SHWSSP_API_KEY
+    string "开源协议 API Key（sh- 开头）"
+    depends on SHWSSP_DEVICE_SERVICE && SHWSSP_PROTOCOL_OPEN
+    default ""
+    help
+        默认留空，使用时必须填自己在开放平台创建的 Key（只显示一次）。
+        留空则无法报名，日志会提示。
+
+config SHWSSP_CATEGORY
+    string "设备分类（控制台卡片样式）"
+    depends on SHWSSP_DEVICE_SERVICE
+    default "小智Ai"
+    help
+        平台先看 category 再按 UUID 前缀兜底决定卡片样式。
+        默认“小智Ai”。平台按 category 决定控制台卡片样式，
+        想换成别的类型时可填：语音助手 / 灯光控制 / 开关控制 / 红外控制 /
+        温湿度传感器 / 雨水传感器 / 电脑开关机 / 网络唤醒。
+
+config SHWSSP_HTTP_BASE
+    string "平台地址(HTTP/WS 基址)"
+    depends on SHWSSP_DEVICE_SERVICE
+    default "https://shwssp.xiaozhimcp.top"
+    help
+        WebSocket 由它推导（https -> wss）。真实环境保持 https。
+
+config SHWSSP_WS_PATH
+    string "长连接路径"
+    depends on SHWSSP_DEVICE_SERVICE
+    default "/xiaozhi/shwssp/device"
+    help
+        平台固定路径，勿改。
+
+config SHWSSP_UUID_PREFIX
+    string "设备 UUID 前缀"
+    depends on SHWSSP_DEVICE_SERVICE
+    default "XZAI-"
+    help
+        默认 XZAI-（平台认识的“语音助手”前缀）。
+        注意：UUID 是平台侧唯一身份，改前缀 = 平台里的另一台新设备。
+
+config SHWSSP_UUID_SUFFIX_LEN
+    int "UUID 后缀位数（MAC 的 MD5 取末尾 N 位）"
+    depends on SHWSSP_DEVICE_SERVICE
+    range 4 12
+    default 4
+    help
+        UUID = 前缀 + MD5(MAC) 末尾 N 位（全大写），例如 N=4 -> XZAI-9KE6。
+        改 N 也会改变 UUID，已绑定的设备不要随便改。
+
+config SHWSSP_UUID_SALT
+    string "UUID 派生素盐（一般留空）"
+    depends on SHWSSP_DEVICE_SERVICE
+    default ""
+    help
+        只有平台侧该 UUID 留下了坏记录、需要换一个干净 UUID 时才填。
+
+config SHWSSP_DEVICE_NAME
+    string "上报给平台的设备名称"
+    depends on SHWSSP_DEVICE_SERVICE
+    default "小智Ai语音助手"
+
+config SHWSSP_DEVICE_MODEL
+    string "上报给平台的设备型号"
+    depends on SHWSSP_DEVICE_SERVICE
+    default "xiaozhi-Ai"
+    help
+        设备型号，上报给平台展示用。
+        留空则自动使用当前 SDK 的板型名（BOARD_TYPE，例如 atk-dnesp32s3-box）。
+
+config SHWSSP_REPORT_INTERVAL_SEC
+    int "上报间隔（秒）"
+    depends on SHWSSP_DEVICE_SERVICE
+    range 5 15
+    default 5
+    help
+        必须小于平台 20 秒应用层心跳超时，默认 5 秒。
+
+config SHWSSP_WAKE_COMMAND
+    string "唤醒指令名"
+    depends on SHWSSP_DEVICE_SERVICE
+    default "Wake"
+    help
+        平台下发“命令名 == 本值”时触发 AI 对话（比较时大小写不敏感）。
+        平台若在 params 里带 text/wake_word/wake_text/content，则用那段文字当唤醒词；
+        没带就用本值本身（默认 Wake）。
+config SHWSSP_WAKE_STEP_DELAY_MS
+    int "唤醒状态切换轮询间隔（毫秒）"
+    depends on SHWSSP_DEVICE_SERVICE
+    range 20 500
+    default 100
+    help
+        唤醒时“说话中 -> 打断 -> 聆听中 -> 关通道 -> 待命 -> 真正唤醒”这段切换，
+        每步之间最多等这么久就重新检查一次状态。默认 100ms：
+        太快（如 10ms）时可能出现“只回到待命、新的唤醒词没发出去”，
+        因为状态机和音频通道需要一点时间收尾；一般 100~200ms 最稳。
+
+config SHWSSP_AUTO_RECONNECT
+    bool "断线自动重连"
+    depends on SHWSSP_DEVICE_SERVICE
+    default y
+    help
+        勾选：WSS / 注册断开后按退避间隔自动重新注册并重连（推荐）。
+        取消：断开一次后停止平台服务，等网络重新连上或重启才恢复。
+
+config SHWSSP_TLS_VERIFY
+    bool "校验服务器证书（根证书）"
+    depends on SHWSSP_DEVICE_SERVICE
+    default y
+    help
+        勾选：平台地址必须是 https / wss（拒绝明文），服务器证书由 ESP-IDF
+        内置根证书库（crt_bundle）校验。校验的是根证书，证书续签不会失效。
+        取消：允许 http / ws 明文地址，仅调试用，正式环境不要关。
+
+endmenu
+#———————————————————————————————————————————————

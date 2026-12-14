@@ -10,14 +10,15 @@ namespace dafeiyu {
  *   /api/state 全部排队 → 画面在动、车不动。所以图传自己起一台。
  *
  * 内容：
- *   GET /            图传遥控页（视频 + 摇杆 + 速度）
- *   GET /stream      multipart/x-mixed-replace，固定 10fps
- *   GET /frame       单帧 JPEG（Safari 只渲染 MJPEG 第一帧时的兜底）
+ *   GET /            图传遥控页（视频 + 车身/头部双摇杆 + 快捷动作）
+ *   GET /stream      multipart/x-mixed-replace，目标 10fps
+ *   GET /frame       单帧 JPEG（网页默认串行获取，避免慢帧请求互相取消）
  *
  * 屏幕：图传全程**不碰** Capture()，所以设备屏上的表情/时钟照常显示（用户要求「保持脸」）。
  */
 bool StartCamStreamServer();
-void StopCamStreamServer();
+// false 表示仍有请求未退出；此时不能恢复语音与相机并发使用。
+bool StopCamStreamServer();
 bool CamStreamRunning();
 
 /* ── 空闲自动退出（2026-11-12）──────────────────────────────────────────

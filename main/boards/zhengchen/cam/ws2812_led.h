@@ -20,7 +20,8 @@
     彩灯完全交给用户，不然刚设的颜色一下就被状态灯覆盖了。
 
     线程模型：Set() 可能从 httpd 任务（网页）或主循环（MCP 工具）调，
-    效果由一个常驻低优先级任务算，两者都用 mutex_ 保护灯带句柄。 */
+    参数与灯带操作都由 mutex_ 保护。静态效果由设置者输出一次；
+    动态效果懒创建一个低优先级任务，切回静态后任务等待设置通知。 */
 class Ws2812Led : public Led {
 public:
     Ws2812Led(gpio_num_t gpio, int count);
@@ -33,7 +34,8 @@ public:
                传空串表示保持当前颜色不变。
         level: 0-100，传 -1 表示保持当前亮度。
         effect: on / off / breathe / blink / rainbow（开/关/呼吸/闪烁/彩虹）。
-        返回 false = 颜色或效果名不认识（调用方负责提示）。 */
+        off 同时取消律动及旧效果恢复，保证关灯后不会被退出律动重新点亮。
+        返回 false = 参数无效、驱动未初始化或静态输出失败（调用方负责提示）。 */
     bool Set(const std::string& color, int level, const std::string& effect);
 
     /** 当前状态（JSON 字符串），给网页 /api/led 与 /api/state 用 */
@@ -43,12 +45,17 @@ public:
        on  = 记住当前效果，切到 music（亮度/色相随声音跳）；
        off = 恢复之前的效果。重复调用幂等。 */
     void SetDanceMode(bool on);
-    bool DanceModeOn() const { return dance_mode_; }
+    bool DanceModeOn() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return dance_mode_;
+    }
 
 private:
     led_strip_handle_t strip_ = nullptr;
     int count_;
-    std::mutex mutex_;
+    gpio_num_t gpio_;
+    esp_err_t output_error_ = ESP_ERR_INVALID_STATE;
+    mutable std::mutex mutex_;
     TaskHandle_t task_ = nullptr;
 
     uint8_t r_ = 0x3D, g_ = 0x5A, b_ = 0xFE;   // 默认蓝紫色
@@ -58,7 +65,11 @@ private:
     char dance_prev_effect_[16] = "on";         // 开律动前的效果，关掉时恢复
 
     /** 套上亮度（gamma 2 感知校正）把颜色发到灯带。调用方需已持有 mutex_ */
-    void ShowScaled_(uint8_t r, uint8_t g, uint8_t b, float factor);
+    bool ShowScaled_(uint8_t r, uint8_t g, uint8_t b, float factor);
+
+    /** 懒创建动态效果任务（幂等），调用方需持有 mutex_。
+        Set() 和 SetDanceMode() 共用；静态 on/off 不创建任务。 */
+    void EnsureTask_();
 
     static void EffectTask_(void* arg);
 };

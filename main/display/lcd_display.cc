@@ -164,10 +164,8 @@ SpiLcdDisplay::SpiLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_h
     // 分配不出来就自动降级回保守配置，不死机。
     uint32_t lines = 20;
     bool use_double = false;
-#if defined(CONFIG_BOARD_TYPE_ZHENGCHEN_CAM)
-    lines = 40;
-    use_double = true;
-#endif
+    // CAM 还需为相机 DMA、联网激活和 TLS 留内部 RAM，使用 20 行单缓冲。
+    // 横屏比 40 行双缓冲少占 37.5KB，避免联网后无法创建 8KB 激活任务。
     auto need_bytes = [&]() -> size_t {
         return static_cast<size_t>(width_) * lines * 2 * (use_double ? 2 : 1);
     };

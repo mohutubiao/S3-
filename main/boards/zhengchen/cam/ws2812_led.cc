@@ -82,7 +82,7 @@ void HsvToRgb(int h, float s, float v, uint8_t* r, uint8_t* g, uint8_t* b) {
 
 }  // namespace
 
-Ws2812Led::Ws2812Led(gpio_num_t gpio, int count) : count_(count) {
+Ws2812Led::Ws2812Led(gpio_num_t gpio, int count) : count_(count), gpio_(gpio) {
     /* 配置抄自 main/led/circular_strip.cc —— 同一颗 WS2812，
        GRB 分量序 + 10MHz RMT，这套参数是验证过能点亮的。 */
     led_strip_config_t cfg = {};
@@ -94,13 +94,16 @@ Ws2812Led::Ws2812Led(gpio_num_t gpio, int count) : count_(count) {
     led_strip_rmt_config_t rmt = {};
     rmt.resolution_hz = 10 * 1000 * 1000;
 
-    if (led_strip_new_rmt_device(&cfg, &rmt, &strip_) != ESP_OK) {
-        ESP_LOGE(TAG, "WS2812 初始化失败 (gpio=%d)", (int)gpio);
+    output_error_ = led_strip_new_rmt_device(&cfg, &rmt, &strip_);
+    if (output_error_ != ESP_OK) {
+        ESP_LOGE(TAG, "WS2812 初始化失败 (gpio=%d): %s", (int)gpio, esp_err_to_name(output_error_));
         strip_ = nullptr;
         return;
     }
-    led_strip_clear(strip_);
-    ESP_LOGI(TAG, "WS2812 就绪: gpio=%d, %d 颗", (int)gpio, count_);
+    output_error_ = led_strip_clear(strip_);
+    ESP_LOGI(TAG, "WS2812: gpio=%d, %d 颗, 初始清灯=%s", (int)gpio, count_,
+             esp_err_to_name(output_error_));
+    gpio_dump_io_configuration(stdout, 1ULL << gpio_);
 }
 
 Ws2812Led::~Ws2812Led() {
@@ -108,31 +111,65 @@ Ws2812Led::~Ws2812Led() {
         vTaskDelete(task_);
         task_ = nullptr;
     }
+    orb_audio_set_consumer_enabled(ORB_AUDIO_CONSUMER_LED, 0);
     if (strip_ != nullptr) {
         led_strip_del(strip_);
     }
 }
 
-void Ws2812Led::ShowScaled_(uint8_t r, uint8_t g, uint8_t b, float factor) {
+bool Ws2812Led::ShowScaled_(uint8_t r, uint8_t g, uint8_t b, float factor) {
     if (strip_ == nullptr) {
-        return;
+        return false;
     }
     /* 亮度用平方（gamma≈2）：人眼对低亮度变化更敏感，
        线性缩放在 10% 以下几乎看不出差别。 */
     int lvl = (int)(level_ * factor);
-    if (lvl > 100) lvl = 100;
-    if (lvl < 0) lvl = 0;
+    if (lvl > 100)
+        lvl = 100;
+    if (lvl < 0)
+        lvl = 0;
     auto scale = [lvl](uint8_t c) -> uint32_t {
         uint32_t v = (uint32_t)c * lvl / 100;
         return (v * v) / 255;
     };
+    esp_err_t err = ESP_OK;
     for (int i = 0; i < count_; i++) {
-        led_strip_set_pixel(strip_, i, scale(r), scale(g), scale(b));
+        err = led_strip_set_pixel(strip_, i, scale(r), scale(g), scale(b));
+        if (err != ESP_OK) {
+            break;
+        }
     }
-    led_strip_refresh(strip_);
+    if (err == ESP_OK) {
+        err = led_strip_refresh(strip_);
+    }
+    if (err != ESP_OK && err != output_error_) {
+        ESP_LOGE(TAG, "GPIO%d 彩灯输出失败: %s", (int)gpio_, esp_err_to_name(err));
+    }
+    output_error_ = err;
+    return err == ESP_OK;
+}
+
+/* 2026-11-20 懒创建效果任务：Set() 与 SetDanceMode() 共用。
+   Why：原来只有 Set() 建任务；用户只勾了"彩灯律动"（/api/config?dance=1
+   或开机恢复 NVS）而没 Set 过灯时 task_ 恒为 nullptr，EffectTask_ 不跑，
+   灯停在初始化后的全黑 —— 表现为"律动开关打开了但灯根本不亮"。 */
+void Ws2812Led::EnsureTask_() {
+    if (task_ != nullptr || strip_ == nullptr || strcmp(effect_, "on") == 0 ||
+        strcmp(effect_, "off") == 0) {
+        return;
+    }
+    if (xTaskCreate(EffectTask_, "ws2812_fx", 3072, this, 3, &task_) != pdPASS) {
+        ESP_LOGE(TAG, "效果任务创建失败");
+        task_ = nullptr;
+    }
 }
 
 bool Ws2812Led::Set(const std::string& color, int level, const std::string& effect) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (strip_ == nullptr) {
+        ESP_LOGE(TAG, "彩灯驱动未初始化: %s", esp_err_to_name(output_error_));
+        return false;
+    }
     /* 1. 颜色：空串 = 保持当前色（网页可以只调亮度） */
     if (!color.empty()) {
         uint8_t r, g, b;
@@ -166,33 +203,39 @@ bool Ws2812Led::Set(const std::string& color, int level, const std::string& effe
     }
     strncpy(effect_, e.c_str(), sizeof(effect_) - 1);
     effect_[sizeof(effect_) - 1] = '\0';
+    if (e == "off") {
+        // 明确关灯同时结束律动，后续退出律动不能恢复关灯前的效果。
+        dance_mode_ = false;
+        strcpy(dance_prev_effect_, "off");
+    }
 
-    /* 4. 懒启动效果任务：一个常驻低优先级任务按当前 effect 刷灯，
-       之后每次 Set 只改参数就行，不用杀任务重建（重建有 join 竞态）。 */
-    if (task_ == nullptr && strip_ != nullptr) {
-        if (xTaskCreate(EffectTask_, "ws2812_fx", 3072, this, 3, &task_) != pdPASS) {
-            ESP_LOGE(TAG, "效果任务创建失败");
-            task_ = nullptr;
-        }
+    /* 动态效果才懒创建任务；静态效果在锁内立即输出一次。 */
+    EnsureTask_();
+    orb_audio_set_consumer_enabled(ORB_AUDIO_CONSUMER_LED, task_ != nullptr && strip_ != nullptr &&
+                                                               count_ > 0 &&
+                                                               strcmp(effect_, "music") == 0);
+    bool output_ok = true;
+    if (strcmp(effect_, "on") == 0) {
+        output_ok = ShowScaled_(r_, g_, b_, 1.0f);
+    } else if (strcmp(effect_, "off") == 0) {
+        output_ok = ShowScaled_(0, 0, 0, 0);
     }
-    /* 静态效果立即刷一次，别等任务的第一个 tick（30~200ms 的延迟
-       在语音场景听感上就是"没反应"） */
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (strcmp(effect_, "on") == 0) {
-            ShowScaled_(r_, g_, b_, 1.0f);
-        } else if (strcmp(effect_, "off") == 0) {
-            ShowScaled_(0, 0, 0, 0);
-        }
+    if (task_ != nullptr) {
+        xTaskNotifyGive(task_);
     }
-    ESP_LOGI(TAG, "彩灯: #%02X%02X%02X 亮度%d 效果%s", r_, g_, b_, level_, effect_);
-    return true;
+    ESP_LOGI(TAG, "彩灯请求: GPIO%d #%02X%02X%02X 亮度%d 效果%s, 最近输出=%s", (int)gpio_, r_, g_,
+             b_, level_, effect_, esp_err_to_name(output_error_));
+    gpio_dump_io_configuration(stdout, 1ULL << gpio_);
+    return output_ok;
 }
 
 std::string Ws2812Led::GetStateJson() {
-    char buf[96];
-    snprintf(buf, sizeof(buf), "{\"color\":\"#%02X%02X%02X\",\"brightness\":%d,\"effect\":\"%s\"}",
-             r_, g_, b_, level_, effect_);
+    std::lock_guard<std::mutex> lock(mutex_);
+    char buf[192];
+    snprintf(buf, sizeof(buf),
+             "{\"color\":\"#%02X%02X%02X\",\"brightness\":%d,\"effect\":\"%s\","
+             "\"gpio\":%d,\"output_error\":\"%s\"}",
+             r_, g_, b_, level_, effect_, (int)gpio_, esp_err_to_name(output_error_));
     return std::string(buf);
 }
 
@@ -208,6 +251,7 @@ void Ws2812Led::SetDanceMode(bool on) {
         dance_prev_effect_[sizeof(dance_prev_effect_) - 1] = '\0';
         strncpy(effect_, "music", sizeof(effect_) - 1);
         effect_[sizeof(effect_) - 1] = '\0';
+        /* 任务在下面统一按最终效果启动，支持从未设置过灯时直接开律动。 */
     } else {
         strncpy(effect_, dance_prev_effect_, sizeof(effect_) - 1);
         effect_[sizeof(effect_) - 1] = '\0';
@@ -219,6 +263,13 @@ void Ws2812Led::SetDanceMode(bool on) {
         }
     }
     dance_mode_ = on;
+    EnsureTask_();
+    orb_audio_set_consumer_enabled(ORB_AUDIO_CONSUMER_LED, task_ != nullptr && strip_ != nullptr &&
+                                                               count_ > 0 &&
+                                                               strcmp(effect_, "music") == 0);
+    if (task_ != nullptr) {
+        xTaskNotifyGive(task_);
+    }
     ESP_LOGI(TAG, "律动模式 -> %d (恢复效果 %s)", on ? 1 : 0, dance_prev_effect_);
 }
 
@@ -227,14 +278,13 @@ void Ws2812Led::EffectTask_(void* arg) {
     const int64_t t0 = esp_timer_get_time();
     while (true) {
         const int64_t now = esp_timer_get_time() - t0;   // us
+        bool animated;
         {
             std::lock_guard<std::mutex> lock(self->mutex_);
             const char* e = self->effect_;
-            if (strcmp(e, "on") == 0) {
-                self->ShowScaled_(self->r_, self->g_, self->b_, 1.0f);
-            } else if (strcmp(e, "off") == 0) {
-                self->ShowScaled_(0, 0, 0, 0);
-            } else if (strcmp(e, "breathe") == 0) {
+            animated = strcmp(e, "on") != 0 && strcmp(e, "off") != 0;
+            /* 静态效果已由设置者在同一把锁内输出，不重复刷新 RMT。 */
+            if (strcmp(e, "breathe") == 0) {
                 /* 2.8 秒一个呼吸周期，最低留 8% 别全黑（全黑像关了） */
                 float f = 0.08f + 0.92f * (0.5f - 0.5f * cosf(now * 2.0f * (float)M_PI / 2800000.0f));
                 self->ShowScaled_(self->r_, self->g_, self->b_, f);
@@ -275,11 +325,11 @@ void Ws2812Led::EffectTask_(void* arg) {
                 self->ShowScaled_(r, g, b, factor);
             }
         }
-        /* 呼吸/彩虹/律动 30ms 一帧才顺滑；静态效果降到 200ms 省刷新 */
-        const bool animated = (strcmp(self->effect_, "breathe") == 0) ||
-                              (strcmp(self->effect_, "rainbow") == 0) ||
-                              (strcmp(self->effect_, "music") == 0) ||
-                              (strcmp(self->effect_, "blink") == 0);
-        vTaskDelay(pdMS_TO_TICKS(animated ? 30 : 200));
+        if (animated) {
+            vTaskDelay(pdMS_TO_TICKS(30));
+        } else {
+            /* 通知保留到 take，避免设置与等待之间丢失唤醒。 */
+            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        }
     }
 }

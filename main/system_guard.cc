@@ -25,6 +25,10 @@ volatile uint32_t s_lvgl_ms = 0;
 volatile bool s_fired = false;
 RTC_DATA_ATTR char s_last_event[96] = "none";
 
+/* 2026-11-21：主任务当前阶段。只存字符串字面量指针（都是常量，不会失效）。 */
+volatile const char* s_main_stage = "启动中";
+volatile uint32_t s_main_stage_ms = 0;
+
 uint32_t NowMs() {
     return static_cast<uint32_t>(esp_timer_get_time() / 1000);
 }
@@ -63,6 +67,11 @@ void Fire(const char* who, uint32_t idle_ms) {
              who, static_cast<unsigned>(idle_ms));
     ESP_LOGE(TAG, "!!! %s 超过 %ums 没有心跳（UI/按键已失效），打印任务表后自动重启 !!!",
              who, static_cast<unsigned>(idle_ms));
+    /* 2026-11-21：卡在哪一步。s_main_stage 是主循环最后登记的阶段，
+       停留时长 = 从登记到现在，一般就等于 idle_ms。 */
+    const uint32_t stage_ms = s_main_stage_ms;
+    ESP_LOGE(TAG, ">>> 主任务最后阶段：%s（已停留 %ums）<<<",
+             s_main_stage, static_cast<unsigned>(stage_ms ? (NowMs() - stage_ms) : 0));
     DumpTasks();
     /* 给串口一点时间把上面几行发出去（115200 下 ~30 行约 30ms，留 100ms 余量） */
     vTaskDelay(pdMS_TO_TICKS(100));
@@ -125,4 +134,10 @@ void SystemGuardNotifyLvgl() {
 
 const char* SystemGuardLastEvent() {
     return s_last_event;
+}
+
+void SystemGuardSetMainStage(const char* stage) {
+    /* 只登记字面量指针，不拷贝 —— 调用方必须传常量字符串。 */
+    s_main_stage = stage;
+    s_main_stage_ms = NowMs();
 }

@@ -15,8 +15,17 @@
 static int16_t s_ring[SPEC_FFT_N];
 static volatile uint32_t s_total = 0;   /* 累计写入样本数（单调递增） */
 
+static unsigned int s_consumer_enabled = 1;
+
+void spec_fft_set_consumer_enabled(int enabled) {
+    __atomic_store_n(&s_consumer_enabled, enabled != 0, __ATOMIC_RELAXED);
+}
+
 void spec_fft_feed_pcm(const int16_t* pcm, int n) {
-    if (pcm == NULL || n <= 0) return;
+    if (!__atomic_load_n(&s_consumer_enabled, __ATOMIC_RELAXED))
+        return;
+    if (pcm == NULL || n <= 0)
+        return;
     /* 块拷贝代替逐样本取模（音频任务热路径）。
        ⚠️ n 可能大于环形缓冲（512）：音乐流块可达上千样本，
        必须按剩余空间分块拷贝 —— 2026-11-06 首版只写了

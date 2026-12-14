@@ -1,11 +1,13 @@
 #pragma once
-#include <vector>
-#include <functional>
+#include <driver/gpio.h>
+#include <driver/temperature_sensor.h>
+#include <esp_adc/adc_oneshot.h>
 #include <esp_log.h>
 #include <esp_timer.h>
-#include <driver/gpio.h>
-#include <esp_adc/adc_oneshot.h>
-#include <driver/temperature_sensor.h> 
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <functional>
+#include <vector>
 #include "application.h"
 
 class PowerManager {
@@ -78,36 +80,8 @@ private:
         }
         average_adc /= adc_values_.size();
 
-       
-        // 定义电池电量区间
-        const struct {
-            uint16_t adc;
-            uint8_t level;
-        } levels[] = {
-            {2030, 0},
-            {2134, 20},
-            {2252, 40},
-            {2370, 60},
-            {2488, 80},
-            {2606, 100}
-        };
-        // 低于最低值时
-        if (average_adc < levels[0].adc) {
-            battery_level_ = 0;
-        }
-        // 高于最高值时
-        else if (average_adc >= levels[5].adc) {
-            battery_level_ = 100;
-        } else {
-            // 线性插值计算中间值
-            for (int i = 0; i < 5; i++) {
-                if (average_adc >= levels[i].adc && average_adc < levels[i+1].adc) {
-                    float ratio = static_cast<float>(average_adc - levels[i].adc) / (levels[i+1].adc - levels[i].adc);
-                    battery_level_ = levels[i].level + ratio * (levels[i+1].level - levels[i].level);
-                    break;
-                }
-            }
-        }
+        // 定时采样与开机自检复用同一张电量换算表。
+        battery_level_ = RawToPercent(average_adc);
         // 检查是否达到低电量阈值
         if (adc_values_.size() >= kBatteryAdcDataCount) {
             bool new_low_battery_status = battery_level_ <= kLowBatteryLevel;
@@ -137,6 +111,67 @@ private:
 
 
 public:
+    /* ── 2026-11-19 开机低电保护用的三个接口（移植 1.54tft-dafeiyu）──
+       为什么不能直接用 GetBatteryLevel()：那是 1Hz 定时器喂出来的，
+       构造完要 3 秒才有第一个数；而低电保护必须在屏幕背光/功放/WiFi
+       启动之前就做完判断，等不起。 */
+
+    /** 平均 ADC → 0~100。定时采样与开机自检共用，改表只改这一处。 */
+    static uint32_t RawToPercent(uint32_t average_adc) {
+        const struct {
+            uint16_t adc;
+            uint8_t level;
+        } levels[] = {
+            {2030, 0},
+            {2134, 20},
+            {2252, 40},
+            {2370, 60},
+            {2488, 80},
+            {2606, 100}
+        };
+        if (average_adc < levels[0].adc) {
+            return 0;
+        }
+        if (average_adc >= levels[5].adc) {
+            return 100;
+        }
+        for (int i = 0; i < 5; i++) {
+            if (average_adc >= levels[i].adc && average_adc < levels[i+1].adc) {
+                float ratio = static_cast<float>(average_adc - levels[i].adc) /
+                              (levels[i+1].adc - levels[i].adc);
+                return levels[i].level + ratio * (levels[i+1].level - levels[i].level);
+            }
+        }
+        return 0;
+    }
+
+    /** 同步采 samples 次取均值（与定时器同口径：每样本 +80 偏置）。
+        返回 0 = ADC 没起来 / 全部采样失败；调用方要判 0，别当成"电量 0%"。 */
+    uint32_t ReadRawAverageSync(int samples = 5, int gap_ms = 20) {
+        if (adc_handle_ == nullptr) {
+            return 0;
+        }
+        uint32_t sum = 0;
+        int ok = 0;
+        for (int i = 0; i < samples; ++i) {
+            int v = 0;
+            if (adc_oneshot_read(adc_handle_, ADC_CHANNEL_9, &v) == ESP_OK) {
+                sum += static_cast<uint32_t>(v + 80);
+                ++ok;
+            }
+            if (gap_ms > 0) {
+                vTaskDelay(pdMS_TO_TICKS(gap_ms));
+            }
+        }
+        return ok > 0 ? (sum / static_cast<uint32_t>(ok)) : 0;
+    }
+
+    /** 充电脚原始电平（高 = 正在充电）。不看 battery_level_、也不等 1Hz 采样：
+        开机自检必须立刻知道有没有插着充电器。 */
+    bool ReadChargingPin() const {
+        return charging_pin_ != GPIO_NUM_NC && gpio_get_level(charging_pin_) == 1;
+    }
+
     PowerManager(gpio_num_t pin) : charging_pin_(pin) {
         
         // 初始化充电引脚

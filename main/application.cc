@@ -11,14 +11,33 @@
 #include "system_info.h"
 #include "text_glyph_payload.h"
 #include "websocket_protocol.h"
+//——————————————— SH远程唤醒部分：平台接入服务 ———————————————
+// 由 menuconfig 的 SHWSSP_DEVICE_SERVICE 控制；网络连上即启动、断开即停止。
+#include <sdkconfig.h>
+#if CONFIG_SHWSSP_DEVICE_SERVICE
+#include "shwssp_device_service.h"
+#endif
+//———————————————————————————————————————————————
 
 #include <driver/gpio.h>
 #include <esp_log.h>
 #include <arpa/inet.h>
 #include <cJSON.h>
+#include <algorithm>
 #include <cstring>
 
 #define TAG "Application"
+
+/* ── 2026-11-20 打断安全音量（用户定案：「打断开启自动降低，不用打断还是能开最高」）
+   现象：语音打断开着时，AI 说话会被自己喇叭的回声打断（服务器 VAD 把回声当用户插话）。
+   机理：本板单麦、无回采脚，喇叭声原音量进上行；AEC 之后回声仍有 400~600，
+         与正常说话（同样 500~600）完全重叠，纯能量门限切不开 → 要么挡人、要么放回声。
+   做法：打断开着时，AI 说话期间把播放幅度压到 50%（-6dB），回声同步减半到 ~300，
+         配合 audio_service.cc 里 450 的上行门限，就能"回声进不来、人喊能进去"。
+   代价：打断开着时 AI 说话/放歌音量只有用户设定的一半左右（听完立刻恢复，
+         不写 NVS、不改用户音量数字）。不想被压低就把语音打断关掉。
+   调参：又被自己打断 → 0.5 降到 0.4；打断费劲 → 0.5 提到 0.6 或降门限。 */
+static constexpr float kSpeakingOutputScale = 0.5f;
 
 Application::Application() {
     event_group_ = xEventGroupCreate();
@@ -131,6 +150,12 @@ void Application::Initialize() {
     // Add state change listeners
     state_machine_.AddStateChangeListener([this](DeviceState old_state, DeviceState new_state) {
         xEventGroupSetBits(event_group_, MAIN_EVENT_STATE_CHANGED);
+        /* 2026-11-18 板级钩子：唤醒/待机切换时同步头部姿态（标板）。
+           放在这里而不是主任务事件里，是为了让「唤醒 → 抬头」跟上提示音，
+           不额外等一个主循环 tick。回调必须是非阻塞的。 */
+        if (device_state_cb_) {
+            device_state_cb_(new_state);
+        }
     });
 
     // Start the clock timer to update the status bar
@@ -168,10 +193,21 @@ void Application::Initialize() {
                 msg += data;
                 display->ShowNotification(msg.c_str(), 30000);
                 xEventGroupSetBits(event_group_, MAIN_EVENT_NETWORK_CONNECTED);
+#if CONFIG_SHWSSP_DEVICE_SERVICE
+                //——————————————— SH远程唤醒部分：网络就绪后并行启动 ———————————————
+                // 平台侧的报名 / 注册 / WSS 连接与"激活小智"并行启动，
+                // 但服务任务优先级低于主任务与音频任务，小智这边始终更优先。
+                ShwsspDeviceService::GetInstance().Start();
+                //———————————————————————————————————————————————
+#endif
                 break;
             }
             case NetworkEvent::Disconnected:
                 xEventGroupSetBits(event_group_, MAIN_EVENT_NETWORK_DISCONNECTED);
+#if CONFIG_SHWSSP_DEVICE_SERVICE
+                // [SH远程唤醒] 网络断开时停止平台服务，避免拿着失效连接反复重连
+                ShwsspDeviceService::GetInstance().Stop();
+#endif
                 break;
             case NetworkEvent::WifiConfigModeEnter:
                 // WiFi config mode enter is handled by WifiBoard internally
@@ -229,6 +265,9 @@ void Application::Run() {
         auto bits = xEventGroupWaitBits(event_group_, ALL_EVENTS, pdTRUE, pdFALSE,
                                         pdMS_TO_TICKS(500));
         SystemGuardNotifyMain();
+        /* 2026-11-21 取证：每轮先登记"空闲"，下面每个可能阻塞的阶段再覆盖。
+           卡死时看门狗会把最后这个标记打出来，直接定位到具体调用。 */
+        SystemGuardSetMainStage("空闲等事件");
 
         if (bits & MAIN_EVENT_ERROR) {
             SetDeviceState(kDeviceStateIdle);
@@ -249,24 +288,39 @@ void Application::Run() {
         }
 
         if (bits & MAIN_EVENT_STATE_CHANGED) {
+            SystemGuardSetMainStage("状态切换(STATE_CHANGED)");
             HandleStateChangedEvent();
         }
 
-        if (bits & MAIN_EVENT_PLAYBACK_DRAINED) {
-            // Deferred listening start (auto mode): the playback queue has
-            // drained, so it is now safe to enable voice processing.
-            if (pending_listening_start_ && GetDeviceState() == kDeviceStateListening &&
-                audio_service_.IsPlaybackIdle()) {
-                pending_listening_start_ = false;
-                StartListeningAudio();
-            }
+        /* 延迟启动 listening：播放队列排空后才真正开麦。
+           ⚠️ 2026-11-20 兜底修正：PLAYBACK_DRAINED 只在队列排空那一刻发一次。
+           如果 pending 是在"队列刚好排空之后"挂上的，那个事件永远等不到，
+           设备就会停在 listening 却始终不开麦（用户体感：在聆听，但说什么
+           都没反应）。所以取消"只靠事件"的写法，改成每轮主循环都检查 ——
+           这里既有事件唤醒，也有 500ms 超时唤醒，最坏 500ms 后必然开麦。
+           状态显示在 StartListeningAudio 里统一切"聆听中"，不会提前。 */
+        /* 2026-11-20 打断安全音量的收尾：尾音播完才恢复音量（见
+           ApplyInterruptSafeAudio 里的"尾音保护"）。必须放在下面
+           pending_listening_start_ 之前 —— 那边一开麦就会 PlaySound("叮")，
+           先恢复音量这声"叮"才是正常响度。 */
+        if (interrupt_safe_audio_ && GetDeviceState() != kDeviceStateSpeaking &&
+            audio_service_.IsPlaybackSettled()) {
+            ApplyInterruptSafeAudio(false);
+        }
+
+        if (pending_listening_start_ && GetDeviceState() == kDeviceStateListening &&
+            audio_service_.IsPlaybackSettled()) {
+            pending_listening_start_ = false;
+            StartListeningAudio();
         }
 
         if (bits & MAIN_EVENT_TOGGLE_CHAT) {
+            SystemGuardSetMainStage("切换对话(TOGGLE_CHAT)");
             HandleToggleChatEvent();
         }
 
         if (bits & MAIN_EVENT_START_LISTENING) {
+            SystemGuardSetMainStage("开始监听(START_LISTENING)");
             HandleStartListeningEvent();
         }
 
@@ -275,6 +329,11 @@ void Application::Run() {
         }
 
         if (bits & MAIN_EVENT_SEND_AUDIO) {
+            /* 2026-11-21 取证：这条路径会在主任务里直接做网络发送，
+               最容易在内核 socket 发送缓冲不足时长时间阻塞。 */
+            SystemGuardSetMainStage("发送音频(SEND_AUDIO)");
+            const int64_t t_send_us = esp_timer_get_time();
+            int sent_packets = 0;
             while (auto packet = audio_service_.PopPacketFromSendQueue()) {
                 if (protocol_ && !protocol_->SendAudio(std::move(packet))) {
                     // Drop the remaining packets. Leaving them in the queue would
@@ -285,10 +344,17 @@ void Application::Run() {
                         ;
                     break;
                 }
+                sent_packets++;
+            }
+            const int64_t send_ms = (esp_timer_get_time() - t_send_us) / 1000;
+            if (send_ms > 300) {
+                ESP_LOGW(TAG, "SEND_AUDIO 耗时 %dms（%d 包），主任务被网络发送拖住",
+                         static_cast<int>(send_ms), sent_packets);
             }
         }
 
         if (bits & MAIN_EVENT_WAKE_WORD_DETECTED) {
+            SystemGuardSetMainStage("唤醒处理(WAKE_WORD)");
             HandleWakeWordDetectedEvent();
         }
 
@@ -300,11 +366,24 @@ void Application::Run() {
         }
 
         if (bits & MAIN_EVENT_SCHEDULE) {
-            std::unique_lock<std::mutex> lock(mutex_);
-            auto tasks = std::move(main_tasks_);
-            lock.unlock();
-            for (auto& task : tasks) {
-                task();
+            /* 2026-11-21 取证：MCP 下发、音量切换等都在这里跑，
+               是主任务里另一个可能长时间阻塞的入口。 */
+            SystemGuardSetMainStage("执行排程任务(SCHEDULE)");
+            const int64_t t_task_us = esp_timer_get_time();
+            size_t task_count = 0;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                auto tasks = std::move(main_tasks_);
+                lock.unlock();
+                task_count = tasks.size();
+                for (auto& task : tasks) {
+                    task();
+                }
+            }
+            const int64_t task_ms = (esp_timer_get_time() - t_task_us) / 1000;
+            if (task_ms > 300) {
+                ESP_LOGW(TAG, "SCHEDULE 耗时 %dms（%u 个任务）",
+                         static_cast<int>(task_ms), static_cast<unsigned>(task_count));
             }
         }
 
@@ -335,7 +414,7 @@ void Application::HandleNetworkConnectedEvent() {
             return;
         }
 
-        xTaskCreate(
+        const BaseType_t created = xTaskCreate(
             [](void* arg) {
                 Application* app = static_cast<Application*>(arg);
                 app->ActivationTask();
@@ -343,6 +422,10 @@ void Application::HandleNetworkConnectedEvent() {
                 vTaskDelete(NULL);
             },
             "activation", 4096 * 2, this, 2, &activation_task_handle_);
+        if (created != pdPASS) {
+            ESP_LOGE(TAG, "Failed to create activation task (8192-byte stack)");
+            SystemInfo::PrintHeapStats();
+        }
     }
 
     // Update the status bar immediately to show the network state
@@ -500,6 +583,7 @@ void Application::CheckNewVersion() {
     const int MAX_RETRY = 10;
     int retry_count = 0;
     int retry_delay = 10;  // Initial retry delay in seconds
+    bool activation_display_active = false;
 
     auto& board = Board::GetInstance();
     while (true) {
@@ -553,15 +637,22 @@ void Application::CheckNewVersion() {
         // No new version, mark the current version as valid
         ota_->MarkCurrentVersionValid();
         if (!ota_->HasActivationCode() && !ota_->HasActivationChallenge()) {
-            // Exit the loop if done checking new version
+            // Only a confirmed server response ends the activation display.
+            if (activation_display_active) {
+                display->SetActivationCode("", "");
+            }
             break;
         }
 
         display->SetStatus(Lang::Strings::ACTIVATION);
         // Activation code is shown to the user and waiting for the user to input
-        if (ota_->HasActivationCode()) {
+        if (ota_->HasActivationCode() && !ota_->GetActivationCode().empty()) {
             ShowActivationCode(ota_->GetActivationCode(), ota_->GetActivationMessage());
+        } else {
+            // OTA may retain an old message containing a code when only a challenge remains.
+            display->SetActivationCode("", Lang::Strings::ACTIVATION);
         }
+        activation_display_active = true;
 
         // This will block the loop until the activation is done or timeout
         for (int i = 0; i < 10; ++i) {
@@ -610,18 +701,44 @@ void Application::InitializeProtocol() {
         xEventGroupSetBits(event_group_, MAIN_EVENT_ERROR);
     });
 
-    protocol_->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
+    protocol_->OnIncomingAudio([this, received = uint32_t{0}, dropped_aborted = uint32_t{0},
+                                dropped_state = uint32_t{0}, rejected = uint32_t{0},
+                                queue_max_us = int64_t{0}, last_log_us = int64_t{0}](
+                                   std::unique_ptr<AudioStreamPacket> packet) mutable {
         /* 2026-11-14 打断后丢弃迟到的 TTS 包（根治残音）：
            abort 消息发出 → 服务器停发 → 状态切到 listening 之间有个来回（几十~几百 ms），
            这段窗口里的包如果进了 decode queue，就会在用户刚说完话时突然冒出一小段
            上个回答的尾巴。aborted_ 在 tts start 时清零（见 577 行）。
            注意：只看状态不够 —— 状态切换是 Schedule 到主任务异步做的，
            而这行跑在协议任务里，中间那段时间状态还是 speaking。 */
+        ++received;
+        int64_t queue_us = 0;
+        bool enqueue_failed = false;
         if (aborted_.load()) {
-            return;
+            ++dropped_aborted;
+        } else if (GetDeviceState() == kDeviceStateSpeaking) {
+            const int64_t start_us = esp_timer_get_time();
+            enqueue_failed = !audio_service_.PushPacketToDecodeQueue(std::move(packet));
+            queue_us = esp_timer_get_time() - start_us;
+            queue_max_us = std::max(queue_max_us, queue_us);
+            if (enqueue_failed) {
+                ++rejected;
+            }
+        } else {
+            ++dropped_state;
         }
-        if (GetDeviceState() == kDeviceStateSpeaking) {
-            audio_service_.PushPacketToDecodeQueue(std::move(packet));
+        const int64_t now_us = esp_timer_get_time();
+        if (received % 100 == 0 ||
+            ((queue_us > 20000 || enqueue_failed) && now_us - last_log_us >= 1000000)) {
+            ESP_LOGI(TAG,
+                     "AUDIO RX delivery: received=%lu enqueued=%lu abort_drop=%lu state_drop=%lu "
+                     "queue_reject=%lu queue_max=%luus",
+                     (unsigned long)received,
+                     (unsigned long)(received - dropped_aborted - dropped_state - rejected),
+                     (unsigned long)dropped_aborted, (unsigned long)dropped_state,
+                     (unsigned long)rejected, (unsigned long)queue_max_us);
+            queue_max_us = 0;
+            last_log_us = now_us;
         }
     });
 
@@ -672,7 +789,8 @@ void Application::InitializeProtocol() {
                 return;
             }
             if (strcmp(state->valuestring, "start") == 0) {
-                Schedule([this]() {
+                const auto generation = speaking_generation_.load(std::memory_order_acquire);
+                Schedule([this, generation]() {
                     /* 2026-11-15 修复「按 BOOT 回待机后自己又进对话」（真因是这条）：
                        客户端 exit 只发了 listen stop，服务端手上已经生成的 TTS
                        仍会继续推完。旧代码在这里**无条件**切 Speaking ——
@@ -680,6 +798,13 @@ void Application::InitializeProtocol() {
                        而且会反复循环（日志：idle -> speaking -> listening -> idle
                        每 2~4 秒一轮）。只有确实处于会话中才接受 TTS。 */
                     const auto st = GetDeviceState();
+                    if (generation != speaking_generation_.load(std::memory_order_acquire)) {
+                        ESP_LOGW(TAG, "忽略过期 tts start，generation=%lu current=%lu",
+                                 (unsigned long)generation,
+                                 (unsigned long)speaking_generation_.load(std::memory_order_relaxed));
+                        audio_service_.SetUplinkSuppress(false);
+                        return;
+                    }
                     if (st == kDeviceStateIdle || st == kDeviceStateStarting ||
                         st == kDeviceStateActivating || st == kDeviceStateWifiConfiguring ||
                         st == kDeviceStateAudioTesting) {
@@ -688,17 +813,24 @@ void Application::InitializeProtocol() {
                         return;
                     }
                     aborted_ = false;
+                    /* 2026-11-20 第九轮（用户定案）：不再走"只靠 AEC"的路线。
+                       上一轮对齐上游、说话期间不开上行门限，结果是回声 400~600
+                       原样进服务器，用户在 70 音量下仍被自己的 AI 打断。
+                       现在 SetDeviceState(speaking) 内部会调
+                       ApplyInterruptSafeAudio()：说话期间播放压到 50% + 重开
+                       上行门限（450 / 连续 2 帧），回声 ~300 被挡住、人声 ~600
+                       能过。打断关闭时这两样都不生效，音量可以开到最大。
+                       ⚠️ 别再在这里单独调 SetUplinkSuppress，那一处状态由
+                          ApplyInterruptSafeAudio 统一管，双写会打架。 */
                     SetDeviceState(kDeviceStateSpeaking);
-                    /* 2026-11-07 AI 开口 → 开上行回声滤除（防服务器误打断碎段） */
-                    audio_service_.SetUplinkSuppress(true);
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
                 Schedule([this, display]() {
                     /* 2026-11-06 音乐结束收尾（照搬 C3 小车 application.cc）：
                        TTS 流 stop = 一句话/一首歌播完，退出音乐可视化 */
                     display->SetMusicPlaying(false);
-                    /* AI 说完 → 恢复上行，否则用户下一句就传不出去了 */
-                    audio_service_.SetUplinkSuppress(false);
+                    /* stop 到达时本地尾音可能还在播放；上行门限与安全音量
+                       统一由 ApplyInterruptSafeAudio 在播放排空后成对恢复。 */
                     if (GetDeviceState() == kDeviceStateSpeaking) {
                         if (listening_mode_ == kListeningModeManualStop) {
                             SetDeviceState(kDeviceStateIdle);
@@ -832,6 +964,7 @@ void Application::ShowActivationCode(const std::string& code, const std::string&
 
     // This sentence uses 9KB of SRAM, so we need to wait for it to finish
     Alert(Lang::Strings::ACTIVATION, message.c_str(), "link", Lang::Sounds::OGG_ACTIVATION);
+    Board::GetInstance().GetDisplay()->SetActivationCode(code, message);
 
     for (const auto& digit : code) {
         auto it = std::find_if(digit_sounds.begin(), digit_sounds.end(),
@@ -943,6 +1076,19 @@ void Application::HandleToggleChatEvent() {
         SetListeningMode(mode);
     } else if (state == kDeviceStateSpeaking) {
         AbortSpeaking(kAbortReasonNone);
+        /* ⚠️ 2026-11-19 用户报「按 BOOT 打断，画面已经跳到聆听中，喇叭还在说话」：
+           AbortSpeaking 只负责通知服务器 + 置 aborted_，**本地已解码的音频照播**
+           —— 抖动缓冲里压着 300~800ms，加上 playback queue 还能撑一秒多。
+           这里补一刀把本地队列清掉。ResetDecoder 会 ++playback_generation_，
+           正在写 I2S 的那一帧也会作废，所以是"立刻就静"，不是"播完这句"。
+           副作用：jitter_target_ms_ 可能 -100（上轮没断流时），对打断场景是好事。 */
+        audio_service_.ResetDecoder();
+        speaking_generation_.fetch_add(1, std::memory_order_acq_rel);
+        if (listening_mode_ == kListeningModeManualStop) {
+            SetDeviceState(kDeviceStateIdle);
+        } else {
+            SetDeviceState(kDeviceStateListening);
+        }
     } else if (state == kDeviceStateListening) {
         /* ⚠️ 2026-11-15 修复（用户报「唤醒后再按退不出去」）：
            昨天那版把这里改成只挂空闲定时器、不关通道 —— 但「关通道」本来
@@ -1105,6 +1251,9 @@ void Application::HandleWakeWordDetectedEvent() {
             ;
 
         if (state == kDeviceStateListening) {
+            /* 2026-11-20 取证：聆听中再次命中唤醒词 = 用户听到的"又说一句又响一声"。
+               如果日志里反复出现这行，说明是唤醒词把用户说话/喇叭回声认成了唤醒词。 */
+            ESP_LOGW(TAG, "【叮】聆听中又命中唤醒词，重开一轮（唤醒词=%s）", wake_word.c_str());
             protocol_->SendStartListening(GetDefaultListeningMode());
             audio_service_.ResetDecoder();
             audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
@@ -1162,7 +1311,13 @@ void Application::BeginWakeWordInvoke(const std::string& wake_word) {
             display->SetStatus(Lang::Strings::CONNECTING);
             display->SetEmotion("neutral");
         }
-        audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
+        /* 2026-11-20 用户要求：网页「打字聊天」/「定时提醒」是文字链路，
+           不要每发一句都"叮"一声。pending_chat_text_ 非空 = 这次是文字发的，
+           语音唤醒照旧出音效。wake_popup_preplayed_ 仍置 true，
+           进 listening 时也不会再补一声。 */
+        if (pending_chat_text_.empty()) {
+            audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
+        }
         // Schedule to let the state change be processed first (UI update),
         // then continue with OpenAudioChannel which may block for ~1 second
         Schedule([this, wake_word]() { ContinueWakeWordInvoke(wake_word); });
@@ -1208,6 +1363,19 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
     /* 2026-11-15：慢路径（通道刚重连）的提示音已经在 BeginWakeWordInvoke 里
        播过了，再置位就是第二声"叮"。只有快路径（通道还热）才需要这里补播。 */
     play_popup_on_listening_ = !wake_popup_preplayed_;
+    /* 2026-11-20 文字对话（网页「打字聊天」/ 首页「对话」按钮）：
+       把文本塞进 listen/detect 的 text 字段，服务器会当成"用户说的这句话"
+       去跑 ASR 之后的流程（LLM + TTS）。
+       根因：CONFIG_SEND_WAKE_WORD_DATA 是关的，上面那条 SendWakeWordDetected
+       从来不会执行 → 服务器只收到"开始聆听"、拿不到任何内容，
+       450ms 后自己关掉会话（实测日志：connecting -> listening -> idle，AI 一声不吭）。 */
+    if (!pending_chat_text_.empty()) {
+        protocol_->SendWakeWordDetected(pending_chat_text_);
+        ESP_LOGI(TAG, "文字对话：文本已上报 -> \"%s\"", pending_chat_text_.c_str());
+        pending_chat_text_.clear();
+        /* 2026-11-20 文字链路不补提示音（原来这里置 true，每句都"叮"）。 */
+        play_popup_on_listening_ = false;
+    }
     SetListeningMode(GetDefaultListeningMode());
 #endif
 }
@@ -1224,6 +1392,11 @@ void Application::HandleStateChangedEvent() {
     auto led = board.GetLed();
     led->OnStateChanged();
 
+    /* 2026-11-20 打断安全音量：只在 speaking 生效，其余状态一律恢复。
+       放在 switch 之前，任何离开 speaking 的路径（tts stop / abort / 断网 /
+       按键退出）都会自动恢复，不用在每个分支里各写一遍。 */
+    ApplyInterruptSafeAudio(new_state == kDeviceStateSpeaking);
+
     switch (new_state) {
         case kDeviceStateUnknown:
         case kDeviceStateIdle:
@@ -1235,6 +1408,9 @@ void Application::HandleStateChangedEvent() {
             /* 2026-11-15：记下回待机的时刻，供 HandleWakeWordDetectedEvent 的
                1.5s 冷却判断用（防"刚回待机就被自己的语音尾巴唤醒"）。 */
             idle_enter_us_ = esp_timer_get_time();
+            /* 2026-11-20：没走完的文字对话在这里丢弃，避免下次语音唤醒
+               把旧文字当成用户说的话发出去。 */
+            pending_chat_text_.clear();
             break;
         case kDeviceStateConnecting:
             display->SetStatus(Lang::Strings::CONNECTING);
@@ -1242,7 +1418,12 @@ void Application::HandleStateChangedEvent() {
             display->SetChatMessage("system", "");
             break;
         case kDeviceStateListening:
-            display->SetStatus(Lang::Strings::LISTENING);
+            /* ⚠️ 2026-11-20：SetStatus 不再在这里无条件执行。
+               原因：tts stop 到达时本地播放队列往往还有 200~400ms 没播完，
+               这里立刻把屏幕切成"聆听中"，而声音还在响 —— 就是用户反复
+               反馈的「聆听中还在说话」。状态必须跟着"能不能听"走：
+               只有真正开麦（StartListeningAudio / ConfigureWakeWordForListening）
+               的那一刻才显示"聆听中"，否则保持"说话中"。 */
             display->SetEmotion("neutral");
 
             // Make sure the audio processor is running
@@ -1258,12 +1439,18 @@ void Application::HandleStateChangedEvent() {
                    MAIN_EVENT_PLAYBACK_DRAINED 再真正开麦（延迟最多 ~400ms，
                    换来结尾完整）。真正要打断的场景走 AbortSpeaking → ResetDecoder，
                    不受这里影响。 */
-                if (!audio_service_.IsPlaybackIdle()) {
+                if (!audio_service_.IsPlaybackSettled()) {
                     pending_listening_start_ = true;
+                    /* 还没播完 → 保持"说话中"，等 drain 后再切"聆听中"。
+                       不这样就会出现「屏幕聆听中、喇叭还在说、麦克风还没开」
+                       的三方错位（用户反复反馈的就是这个）。 */
+                    display->SetStatus(Lang::Strings::SPEAKING);
                 } else {
+                    display->SetStatus(Lang::Strings::LISTENING);
                     StartListeningAudio();
                 }
             } else {
+                display->SetStatus(Lang::Strings::LISTENING);
                 ConfigureWakeWordForListening();
             }
             break;
@@ -1272,8 +1459,15 @@ void Application::HandleStateChangedEvent() {
 
             if (listening_mode_ != kListeningModeRealtime) {
                 audio_service_.EnableVoiceProcessing(false);
-                // Only AFE wake word can be detected in speaking mode
-                audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
+                /* 2026-11-17 只在“语音打断”开着时才保留播放期的唤醒词检测。
+                   原来无条件开，但 HandleWakeWordDetectedEvent 里打断关闭时
+                   检测到唤醒词会直接丢弃（application.cc:1098），
+                   等于每 60ms 让麦克风数据白走一遍 AFE 前处理 + wakenet 推理。
+                   实测证据：播放期日志里仍有 `AfeAudioEngine: 待机麦克风峰值`，
+                   而这行只在唤醒词检测开启时打印（afe_audio_engine.cc:277）。
+                   打断开 → 行为不变；打断关 → 播放期 AFE 完全不 feed。 */
+                const bool need_wake_word = voice_interrupt_enabled_ && audio_service_.IsAfeWakeWord();
+                audio_service_.EnableWakeWordDetection(need_wake_word);
             }
             audio_service_.ResetDecoder();
             break;
@@ -1298,11 +1492,17 @@ void Application::StartListeningAudio() {
     protocol_->SendStartListening(listening_mode_);
     audio_service_.EnableVoiceProcessing(true);
 
+    /* 2026-11-20：真正开麦的这一刻才把屏幕切到"聆听中"。
+       延迟启动（pending）路径也走这里，所以两条路径的状态最终一致。 */
+    Board::GetInstance().GetDisplay()->SetStatus(Lang::Strings::LISTENING);
+
     ConfigureWakeWordForListening();
 
     // Play popup sound after ResetDecoder (in EnableVoiceProcessing) has been called
     if (play_popup_on_listening_) {
         play_popup_on_listening_ = false;
+        /* 2026-11-20 取证：用户报「每说一句又响一声」，这行能定位每一次"叮"的来源 */
+        ESP_LOGI(TAG, "【叮】开始聆听，播提示音（mode=%d）", (int)listening_mode_);
         audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
     }
 }
@@ -1415,6 +1615,38 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
     }
 }
 
+/* 2026-11-20 文字对话：先把自己推到待命，再走标准唤醒流程，让
+   ContinueWakeWordInvoke 把文本用 listen/detect 报给服务器。 */
+void Application::SendTextToAi(const std::string& text) {
+    if (!protocol_ || text.empty()) {
+        return;
+    }
+    Schedule([this, text]() {
+        if (!protocol_) {
+            return;
+        }
+        const auto st = GetDeviceState();
+        if (st == kDeviceStateSpeaking) {
+            /* 正在说话：先真停（AbortSpeaking 只管通知服务器，本地队列还得清） */
+            AbortSpeaking(kAbortReasonNone);
+            audio_service_.ResetDecoder();
+            SetDeviceState(kDeviceStateIdle);
+        } else if (st == kDeviceStateListening) {
+            if (protocol_) {
+                protocol_->SendStopListening();
+            }
+            SetDeviceState(kDeviceStateIdle);
+        }
+        if (GetDeviceState() != kDeviceStateIdle) {
+            ESP_LOGW(TAG, "文字对话：当前状态 %d 不是待命，这句没发出去",
+                     (int)GetDeviceState());
+            return;
+        }
+        pending_chat_text_ = text;
+        BeginWakeWordInvoke(text);
+    });
+}
+
 void Application::WakeWordInvoke(const std::string& wake_word) {
     if (!protocol_) {
         return;
@@ -1485,11 +1717,45 @@ void Application::SetVoiceInterruptEnabled(bool enable) {
        回声把唤醒词淹掉，喊了没反应（用户报的「打断没生效」就是这个）。
        静默切换：菜单/网页切开关时不要弹「RTC 模式」通知盖住界面。 */
     ApplyAecMode(enable ? kAecOnDeviceSide : kAecOff, false);
+    /* 2026-11-20：开关要立刻作用于「当前这一段播放」—— 正在说话时关掉打断，
+       要马上恢复音量并关闸，不能等这句说完。 */
+    ApplyInterruptSafeAudio(GetDeviceState() == kDeviceStateSpeaking);
     ESP_LOGI(TAG, "语音打断: %s（AEC 同步%s）",
              enable ? "开" : "关", enable ? "设备端开启" : "关闭");
 }
 
 void Application::SetAecMode(AecMode mode) { ApplyAecMode(mode, true); }
+
+/* 2026-11-20 打断安全音量：AI 说话期间压音量 + 开上行门限；其余时刻恢复。
+   只在「打断开着」时生效 —— 打断关掉时用户要的是"能开最高"，就不压也不开闸。 */
+void Application::ApplyInterruptSafeAudio(bool speaking) {
+    const bool want = speaking && voice_interrupt_enabled_;
+    if (want == interrupt_safe_audio_) {
+        return;   /* 状态没变：不重复写、不刷日志 */
+    }
+    /* 2026-11-20 尾音保护：tts stop 到达时本地队列往往还有 200~400ms 没播完，
+       这时立刻把音量放回 100% 会听到"最后半句突然变大"。
+       所以「要恢复」且还在播 → 先不动，主循环里等播放排空后再调一次。 */
+    if (!want && !audio_service_.IsPlaybackSettled()) {
+        return;
+    }
+    interrupt_safe_audio_ = want;
+
+    auto codec = Board::GetInstance().GetAudioCodec();
+    if (codec != nullptr) {
+        /* ⚠️ 用 SetOutputScale 而不是 SetOutputVolume：后者会把临时值
+           800ms 后写进 NVS，用户设定的音量就被悄悄改掉了。 */
+        codec->SetOutputScale(want ? kSpeakingOutputScale : 1.0f);
+    }
+    /* 上行门限：说话期间把低于 700 的帧当回声滤成静音，真人要连中 2 帧才放行。
+       ⚠️ 这句必须和 SetOutputScale 成对出现：只压音量不开闸，服务器照样能
+          在低音量下听到残余回声；只开闸不压音量，回声 600 > 450 直接穿过去。 */
+    audio_service_.SetUplinkSuppress(want);
+
+    ESP_LOGI(TAG, "打断安全音量: %s（播放 x%.2f，上行门限 %s）",
+             want ? "开" : "关", want ? kSpeakingOutputScale : 1.0f,
+             want ? "开" : "关");
+}
 
 void Application::ApplyAecMode(AecMode mode, bool notify) {
     aec_mode_ = mode;

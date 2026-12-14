@@ -6,6 +6,8 @@
 #include <driver/i2s_std.h>
 #include <esp_idf_version.h>
 
+#include <atomic>
+#include <cstdint>
 #include <vector>
 #include <string>
 #include <functional>
@@ -37,11 +39,30 @@ public:
     virtual ~AudioCodec();
     
     virtual void SetOutputVolume(int volume);
+    /* ── 2026-11-20 临时播放增益（0.0~1.0）────────────────────────────────
+       用途：语音打断开启时，AI 说话（speaking）期间把喇叭幅度压下来，
+             让回声掉到上行门限以下，服务器就不会把它当"用户插话"。
+       ⚠️ 与 SetOutputVolume 的区别：这个**不写 NVS、不改用户音量**，
+          只在播放缓冲里乘一个系数；恢复时置 1.0 即可，用户看到的音量值不变。
+       ⚠️ 目前只有 NoAudioCodec::Write 真正应用（本板 I2S 直连）；
+          走 codec 芯片的板子音量在芯片里，这里不生效也不影响它们。 */
+    void SetOutputScale(float scale) { output_scale_.store(scale); }
+    float output_scale() const { return output_scale_.load(); }
     virtual void SetInputGain(float gain);
     virtual void EnableInput(bool enable);
     virtual void EnableOutput(bool enable);
 
-    virtual void OutputData(std::vector<int16_t>& data);
+    /* 2026-11-21：改成裸指针 + 长度。播放 PCM 已在 PSRAM（PcmVector），
+       原来必须拷进一块内部 RAM 的 std::vector 才能调进来，白占 2.9KB 内部 SRAM。
+       全部 codec 都没有重写这个函数（只有基类实现），所以改签名是安全的。 */
+    virtual void OutputData(const int16_t* data, size_t size);
+    // Bind remote playback to the service generation so reset can cancel an in-flight call.
+    virtual void OutputData(const int16_t* data, size_t size, uint32_t generation) {
+        OutputData(data, size);
+    }
+    // These lifecycle queries must not perform I/O or block the caller.
+    virtual void FlushOutput(uint32_t generation) {}
+    virtual bool IsOutputIdle() const { return true; }
     virtual bool InputData(std::vector<int16_t>& data);
     virtual void Start();
 
@@ -70,6 +91,8 @@ protected:
     int output_channels_ = 1;
     int output_volume_ = 70;
     float input_gain_ = 0.0;
+    /* 2026-11-20 说话期间的临时衰减系数（1.0 = 不衰减），见 SetOutputScale */
+    std::atomic<float> output_scale_{1.0f};
 
     virtual int Read(int16_t* dest, int samples) = 0;
     virtual int Write(const int16_t* data, int samples) = 0;

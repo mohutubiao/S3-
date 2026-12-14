@@ -42,6 +42,16 @@ void orb_audio_feed(orb_audio_t *a, const int16_t *pcm, int n);
    音频播放/录音任务调用 orb_feed_pcm_global 丢入 PCM，
    显示任务每帧调用 orb_take_pcm_global 取走最新电平（无需加锁）。
    返回 1 表示这一帧有新数据，0 表示没有（调用方可自行衰减）。 */
+typedef enum {
+    ORB_AUDIO_CONSUMER_LEGACY = 1u << 0,
+    ORB_AUDIO_CONSUMER_VISUAL = 1u << 1,
+    ORB_AUDIO_CONSUMER_LED = 1u << 2,
+} orb_audio_consumer_t;
+
+/* Defaults to LEGACY enabled for existing boards. Boards opting into lifecycle tracking
+   disable LEGACY and maintain their own independent consumer bits. Task-safe, no locks;
+   an already-running PCM block may finish after its last consumer is disabled. */
+void orb_audio_set_consumer_enabled(orb_audio_consumer_t consumer, int enabled);
 void orb_feed_pcm_global(const int16_t *pcm, int n);
 int  orb_take_pcm_global(float *level, float band[4]);
 

@@ -86,6 +86,14 @@ public:
      */
     void SetFrameSkip(uint32_t skip);
 
+    /**
+     * 可见性开关（2026-11-19）：false 时定时器照跑但**不解码、不渲染**，
+     * playing_ 保持 true —— 这样 IsPlaying() 语义不变，上层「一次性片段播完
+     * 就切回状态层」的状态机不会被误触发。
+     * 用途：对话态唤醒黑层是不透明全屏的，角色根本看不见，解码纯属白烧 CPU。
+     */
+    void SetVisible(bool visible) { visible_ = visible; }
+
 private:
     // GIF decoder instance
     gd_GIF* gif_;
@@ -114,6 +122,9 @@ private:
     // 跳帧（见 SetFrameSkip）
     uint32_t frame_skip_ = 0;
     uint32_t frame_counter_ = 0;
+
+    // 可见性（见 SetVisible）：false = 不下帧、不渲染，但 playing_ 不变
+    bool visible_ = true;
     
     /**
      * Update to next frame

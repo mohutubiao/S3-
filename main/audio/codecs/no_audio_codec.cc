@@ -1,6 +1,7 @@
 #include "no_audio_codec.h"
 
 #include <esp_log.h>
+#include <esp_heap_caps.h>   // 2026-11-21：输出转换缓冲搬 PSRAM
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -217,24 +218,57 @@ NoAudioCodecSimplex::NoAudioCodecSimplex(int input_sample_rate, int output_sampl
 
 int NoAudioCodec::Write(const int16_t* data, int samples) {
     std::lock_guard<std::mutex> lock(data_if_mutex_);
-    std::vector<int32_t> buffer(samples);
+    /* 2026-11-21 内部 SRAM 救急（用户定案「方案 A」）：
+       原来每 20ms 一次 `std::vector<int32_t> buffer(samples)` —— 每秒 50 次
+       malloc/free，单次最多 5.7KB，全在内部 RAM，正是 TLS 申请不到连续块的推手。
+       改成一块**复用**的 PSRAM 缓冲，只按最大帧申请一次。
+       i2s_channel_write 会把数据 memcpy 进内部 DMA 描述符，源缓冲在 PSRAM 没问题。 */
+    static int32_t* s_buf = nullptr;
+    static size_t s_cap = 0;
+    if (samples > 0 && static_cast<size_t>(samples) > s_cap) {
+        int32_t* nb = static_cast<int32_t*>(
+            heap_caps_malloc(static_cast<size_t>(samples) * sizeof(int32_t),
+                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (nb == nullptr) {
+            nb = static_cast<int32_t*>(
+                heap_caps_malloc(static_cast<size_t>(samples) * sizeof(int32_t),
+                                 MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        }
+        if (nb == nullptr) {
+            ESP_LOGE(TAG, "音频输出转换缓冲分配失败：%d 样本", samples);
+            return 0;
+        }
+        if (s_buf != nullptr) {
+            heap_caps_free(s_buf);
+        }
+        s_buf = nb;
+        s_cap = static_cast<size_t>(samples);
+    }
+    if (samples <= 0 || s_buf == nullptr) {
+        return 0;
+    }
 
     // output_volume_: 0-100
     // volume_factor_: 0-65536
-    int32_t volume_factor = pow(double(output_volume_) / 100.0, 2) * 65536;
+    /* 2026-11-20：再乘一个临时衰减系数（默认 1.0，无行为变化）。
+       语音打断开启时由 Application 在 speaking 期间压到 0.5，
+       回声跟着减半 → 上行门限就能把"喇叭自己的声音"和"人说话"分开。
+       ⚠️ 不要改成写 output_volume_：那个会经 SetOutputVolume 落 NVS，
+          用户设定的音量会被临时值覆盖掉。 */
+    int32_t volume_factor = pow(double(output_volume_) / 100.0, 2) * 65536 * (double)output_scale_.load();
     for (int i = 0; i < samples; i++) {
         int64_t temp = int64_t(data[i]) * volume_factor; // 使用 int64_t 进行乘法运算
         if (temp > INT32_MAX) {
-            buffer[i] = INT32_MAX;
+            s_buf[i] = INT32_MAX;
         } else if (temp < INT32_MIN) {
-            buffer[i] = INT32_MIN;
+            s_buf[i] = INT32_MIN;
         } else {
-            buffer[i] = static_cast<int32_t>(temp);
+            s_buf[i] = static_cast<int32_t>(temp);
         }
     }
 
     size_t bytes_written;
-    ESP_ERROR_CHECK(i2s_channel_write(tx_handle_, buffer.data(), samples * sizeof(int32_t), &bytes_written, portMAX_DELAY));
+    ESP_ERROR_CHECK(i2s_channel_write(tx_handle_, s_buf, samples * sizeof(int32_t), &bytes_written, portMAX_DELAY));
     return bytes_written / sizeof(int32_t);
 }
 
@@ -248,8 +282,18 @@ int NoAudioCodec::Read(int16_t* dest, int samples) {
     }
 
     samples = bytes_read / sizeof(int32_t);
+    /* ⚠️ 2026-11-19 麦克风增益实验（原值 >>12）：
+       实测 16bit PCM 的「待机麦克风峰值 RMS」在没人说话时就有 8189~32357
+       （afe_audio_engine.cc 注释：正常说话 800~3000），回声在 3 档音量下仍有
+       18166，整条输入链贴着削顶点 → 回声/人声都挤在 18000~32000 这一小段，
+       音量门限切不开，AEC 也被削顶破坏（非线性）。
+       24 位数据在 32 位槽里左对齐，取 int16 的标准做法是 >>16；>>12 等于
+       额外放大 16 倍（+24dB）。这里改回 >>16 观察：
+         · 待机峰值应落到 300~2000
+         · 唤醒词是否仍然灵敏（风险点！）
+       回滚：把下面的 16 改回 12。 */
     for (int i = 0; i < samples; i++) {
-        int32_t value = bit32_buffer[i] >> 12;
+        int32_t value = bit32_buffer[i] >> 16;
         dest[i] = (value > INT16_MAX) ? INT16_MAX : (value < -INT16_MAX) ? -INT16_MAX : (int16_t)value;
     }
     return samples;

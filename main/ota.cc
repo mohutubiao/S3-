@@ -25,6 +25,19 @@
 
 #define TAG "Ota"
 
+/* ── SH 远程唤醒（2026-11-20）：UTC 时间与时区偏移 ────────────────────────
+   本工程把服务器给的 timestamp 原样写进系统时钟（真 UTC），时区只用 TZ
+   环境变量表达，所以 GetUtcTime() 直接取 time()，不需要反算。
+   时区偏移（分钟，东八区 = 480）单独存，供平台上报表单使用。 */
+static int s_server_timezone_offset_minutes = 0;
+
+time_t Ota::GetUtcTime() {
+    return time(nullptr);
+}
+
+int Ota::GetTimezoneOffsetMinutes() {
+    return s_server_timezone_offset_minutes;
+}
 
 Ota::Ota() {
 #ifdef ESP_EFUSE_BLOCK_USR_DATA
@@ -201,6 +214,7 @@ esp_err_t Ota::CheckVersion() {
             // 存进 RTC 的仍是真 UTC 时间戳 —— 这样 SNTP 兜底同步出来的时间口径一致
             if (cJSON_IsNumber(timezone_offset)) {
                 int offset_min = timezone_offset->valueint;
+                s_server_timezone_offset_minutes = offset_min;  // SH 远程唤醒上报要用
                 int posix = -offset_min;  // 分钟 -> POSIX：东时区取负
                 char tz[32];
                 if (posix % 60 == 0) {

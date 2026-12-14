@@ -16,6 +16,10 @@
 extern "C" {
 #endif
 
+/* Defaults to enabled for existing boards. A board may track spectrum visibility
+   explicitly. Task-safe, no locks; an in-flight PCM block may finish after disable. */
+void spec_fft_set_consumer_enabled(int enabled);
+
 /* 音频任务调用：把输出 PCM 追加进环形缓冲（只 memcpy，无浮点） */
 void spec_fft_feed_pcm(const int16_t* pcm, int n);
 
